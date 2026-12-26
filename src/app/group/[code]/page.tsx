@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useState, use } from "react";
-import { Navbar } from "@/components/Navbar";
 
 interface GroupCartData {
   groupCart: { id: string; shareCode: string; restaurantId: string | null; status: string };
@@ -66,7 +65,6 @@ export default function GroupCartPage({ params }: { params: Promise<{ code: stri
 
   return (
     <div className="min-h-screen bg-white">
-      <Navbar />
       <main className="mx-auto max-w-3xl px-6 py-12">
         <p className="font-mono-label text-xs uppercase text-[#75758a]">SHARED GROUP CART · {code}</p>
         <h1 className="mt-2 font-display text-4xl text-[#17171c]">Group Order</h1>

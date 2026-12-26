@@ -1,17 +1,39 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { Menu, X } from "lucide-react";
 
-export function Navbar({ userEmail }: { userEmail?: string | null }) {
+export function Navbar({ userEmail: propEmail }: { userEmail?: string | null }) {
   const pathname = usePathname();
   const router = useRouter();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [fetchedEmail, setFetchedEmail] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (propEmail !== undefined) return;
+    let cancelled = false;
+    fetch("/api/profile")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!cancelled) {
+          setFetchedEmail(d?.user?.email ?? null);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [pathname, propEmail]);
+
+  if (pathname === "/") return null;
+
+  const userEmail = propEmail !== undefined ? propEmail : fetchedEmail;
 
   async function handleLogout() {
     await fetch("/api/auth/logout", { method: "POST" });
+    setFetchedEmail(null);
     router.push("/login");
     router.refresh();
   }
@@ -46,10 +68,10 @@ export function Navbar({ userEmail }: { userEmail?: string | null }) {
           ))}
         </nav>
 
-        <div className="hidden items-center gap-3 md:flex">
+        <div className="hidden min-w-[160px] items-center justify-end gap-3 md:flex">
           {userEmail ? (
             <>
-              <span className="text-xs text-[#75758a]">{userEmail}</span>
+              <span className="truncate text-xs text-[#75758a]">{userEmail}</span>
               <button onClick={handleLogout} className="btn-pill-outline text-xs">
                 Log out
               </button>
@@ -105,7 +127,7 @@ export function Navbar({ userEmail }: { userEmail?: string | null }) {
                 <Link
                   href="/login"
                   onClick={() => setMobileOpen(false)}
-                  className="btn-pill-outline text-xs"
+                  className="text-sm text-[#212121]"
                 >
                   Log in
                 </Link>

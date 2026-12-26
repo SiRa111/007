@@ -3,7 +3,6 @@ import Link from "next/link";
 import { Reveal } from "@/components/Reveal";
 import { ScrollPanels, type FeaturePanel } from "@/components/ScrollPanels";
 import { ClearOnHome } from "@/components/ClearOnHome";
-import { TiltLink, TiltPanel } from "@/components/TiltLink";
 import { PinnedKitchenReveal } from "@/components/PinnedKitchenReveal";
 
 const FEATURE_PANELS: FeaturePanel[] = [
@@ -119,7 +118,7 @@ export default function HomePage() {
         {/* Hero App Preview */}
         <section className="mx-auto max-w-[1440px] px-4 pb-16 pt-4 sm:px-6 sm:pt-8">
           <Reveal>
-            <TiltPanel className="mx-auto w-full max-w-[1100px] overflow-hidden rounded-[22px] border border-[#e5e7eb] bg-[#eeece7] select-none">
+            <div className="mx-auto w-full max-w-[1100px] overflow-hidden rounded-[22px] border border-[#e5e7eb] bg-[#eeece7] select-none">
               <Image
                 src="/images/hero_image.png?v=1822"
                 alt="Twiggy Genie app preview"
@@ -130,7 +129,7 @@ export default function HomePage() {
                 draggable={false}
                 className="block h-auto w-full select-none"
               />
-            </TiltPanel>
+            </div>
           </Reveal>
         </section>
 
@@ -170,29 +169,32 @@ export default function HomePage() {
 
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 lg:gap-6">
               {CUISINE_CARDS.map((c, idx) => (
-                <Reveal key={c.name} delayMs={idx * 40}>
-                  <TiltLink
-                    href="/genie"
-                    className="group relative block aspect-[4/5] w-full overflow-hidden rounded-[16px] border border-white/25 hover:border-white/60"
-                  >
-                    <Image
-                      src={c.src}
-                      alt={c.alt}
-                      fill
-                      loading="lazy"
-                      sizes="(max-width: 640px) 50vw, 260px"
-                      className="card-img-zoom object-cover"
-                    />
-                    <div className="pointer-events-none absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-black/80 via-black/35 to-transparent transition-opacity duration-300 group-hover:opacity-0" />
-                    <div className="pointer-events-none absolute inset-x-3 bottom-3 transition-opacity duration-300 group-hover:opacity-0">
-                      <p className="text-sm font-medium text-white drop-shadow-sm">{c.name}</p>
-                    </div>
-                    <div className="glass-hover-panel pointer-events-none absolute inset-x-2.5 bottom-2.5 rounded-[12px] px-3 py-2.5 text-white opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100">
-                      <p className="text-xs font-semibold">{c.name}</p>
-                      <p className="mt-0.5 text-[11px] text-white/85">Explore dishes →</p>
-                    </div>
-                  </TiltLink>
-                </Reveal>
+                <div key={c.name} className="tilt-card rounded-[16px]">
+                  <Reveal delayMs={idx * 40}>
+                    <Link
+                      href="/genie"
+                      className="group relative block aspect-[4/5] w-full overflow-hidden rounded-[16px] border border-white/25 hover:border-white/60"
+                    >
+                      <Image
+                        src={c.src}
+                        alt={c.alt}
+                        fill
+                        loading="lazy"
+                        sizes="(max-width: 640px) 50vw, 260px"
+                        className="card-img-zoom object-cover"
+                      />
+                      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-black/80 via-black/35 to-transparent transition-opacity duration-300 group-hover:opacity-0" />
+                      <div className="pointer-events-none absolute inset-x-3 bottom-3 transition-opacity duration-300 group-hover:opacity-0">
+                        <p className="text-sm font-medium text-white drop-shadow-sm">{c.name}</p>
+                      </div>
+                      <div className="glass-hover-panel pointer-events-none absolute inset-x-2.5 bottom-2.5 rounded-[12px] px-3 py-2.5 text-white opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100">
+                        <p className="text-xs font-semibold">{c.name}</p>
+                        <p className="mt-0.5 text-[11px] text-white/85">Explore dishes →</p>
+                      </div>
+                    </Link>
+                  </Reveal>
+                  <span className="card-shine" aria-hidden="true" />
+                </div>
               ))}
             </div>
           </div>
@@ -201,7 +203,7 @@ export default function HomePage() {
         {/* Bottom CTA Band */}
         <section className="mx-auto max-w-6xl px-4 py-16 sm:px-6">
           <Reveal>
-            <TiltPanel className="rounded-[22px] bg-[#003c33] px-6 py-14 text-center text-white sm:px-12">
+            <div className="rounded-[22px] bg-[#003c33] px-6 py-14 text-center text-white sm:px-12">
               <p className="font-mono-label text-xs uppercase text-[#edfce9]">
                 READY IN 30 SECONDS
               </p>
@@ -222,7 +224,7 @@ export default function HomePage() {
                   Connect MCP Client
                 </Link>
               </div>
-            </TiltPanel>
+            </div>
           </Reveal>
         </section>
       </main>

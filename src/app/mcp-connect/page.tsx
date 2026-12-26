@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { Navbar } from "@/components/Navbar";
 
 export default function McpConnectPage() {
   const [token, setToken] = useState<string>("<YOUR_BEARER_TOKEN>");
@@ -57,7 +56,6 @@ export default function McpConnectPage() {
 
   return (
     <div className="min-h-screen bg-white">
-      <Navbar userEmail={userEmail} />
       <main className="mx-auto max-w-4xl px-6 py-12">
         <p className="font-mono-label text-xs uppercase text-[#75758a]">STATELESS STREAMABLE HTTP</p>
         <h1 className="mt-2 font-display text-4xl text-[#17171c]">Connect your MCP client</h1>

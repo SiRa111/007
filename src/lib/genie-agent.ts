@@ -6,6 +6,7 @@ import { z } from "zod";
 import { db } from "@/db";
 import { chatSessions, orders, type DietType } from "@/db/schema";
 import { and, desc, eq } from "drizzle-orm";
+import { appendAgentTurnLog, type AgentStepLog, type ToolCallLog } from "@/lib/agent-logger";
 import type { AuthUser } from "@/lib/auth";
 import {
   checkAllergenSafety,
@@ -16,6 +17,32 @@ import {
 import { dishes } from "@/db/schema";
 import { inArray } from "drizzle-orm";
 import { getCityWeatherSummary, getTimeOfDayContext } from "@/lib/weather";
+import {
+  addToCart,
+  cancelOrder,
+  DomainError,
+  getMenu,
+  placeOrder,
+  previewOrder,
+  searchRestaurants,
+  trackOrder,
+  viewCart,
+  type SessionConstraints,
+} from "@/services/commerce";
+
+const PROMPT_CACHE_TTL_MS = 60_000;
+const promptDataCache = new Map<
+  string,
+  { expiresAt: number; pastSummary: string; weatherSummary: string }
+>();
+
+export function invalidateUserPromptCache(userId: string) {
+  for (const key of promptDataCache.keys()) {
+    if (key.startsWith(`${userId}:`)) {
+      promptDataCache.delete(key);
+    }
+  }
+}
 
 export function extractConstraintsFromMessage(text: string): {
   diet?: DietType;
@@ -145,30 +172,133 @@ export async function createMcpClientForSession(
 }
 
 export async function buildGenieTools(params: {
-  mcpClient: Client;
+  mcpClient?: Client;
+  user?: AuthUser;
+  sessionConstraints?: SessionConstraints;
   sessionId: string;
   userId: string;
   latestUserMessage: string;
+  budgetApprovedByButton?: boolean;
+  toolCallLogs?: ToolCallLog[];
 }) {
-  const { mcpClient, sessionId, userId, latestUserMessage } = params;
+  const {
+    mcpClient,
+    user,
+    sessionConstraints,
+    sessionId,
+    userId,
+    latestUserMessage,
+    budgetApprovedByButton,
+    toolCallLogs,
+  } = params;
   const userConfirmedThisTurn = isExplicitConfirmation(latestUserMessage);
   let blockedHighValueThisTurn = false;
   let blockedBudgetThisTurn = false;
+  let hasMutatedState = false;
+  let mutatingQueue: Promise<unknown> = Promise.resolve();
 
-  async function callMcp(name: string, args: Record<string, unknown>) {
-    const res = await mcpClient.callTool({ name, arguments: args });
-    const textItem = Array.isArray(res.content)
-      ? res.content.find((c: { type: string }) => c.type === "text")
-      : undefined;
-    const rawText = (textItem as { text?: string } | undefined)?.text ?? "{}";
-    try {
-      return JSON.parse(rawText);
-    } catch {
-      return { ok: !res.isError, rawText };
+  const MUTATING_TOOLS = new Set(["add_to_cart", "preview_order", "place_order", "cancel_order"]);
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  async function executeTool(name: string, args: Record<string, unknown>): Promise<any> {
+    const t0 = performance.now();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let parsed: any;
+
+    if (user) {
+      // Direct in-process commerce service execution (zero HTTP /mcp overhead)
+      try {
+        let data: unknown;
+        switch (name) {
+          case "search_restaurants":
+            data = { restaurants: await searchRestaurants(user, args as never, sessionConstraints) };
+            break;
+          case "get_menu":
+            data = await getMenu(
+              user,
+              String(args.restaurantId ?? ""),
+              args as never,
+              sessionConstraints
+            );
+            break;
+          case "add_to_cart":
+            data = await addToCart(user, args as never, sessionConstraints);
+            hasMutatedState = true;
+            break;
+          case "view_cart":
+            data = await viewCart(user, sessionConstraints);
+            break;
+          case "preview_order":
+            data = await previewOrder(user, sessionConstraints);
+            break;
+          case "place_order":
+            data = { order: await placeOrder(user, args as never, sessionConstraints) };
+            hasMutatedState = true;
+            break;
+          case "track_order":
+            data = { order: await trackOrder(user, String(args.orderId ?? "")) };
+            break;
+          case "cancel_order":
+            data = { order: await cancelOrder(user, String(args.orderId ?? "")) };
+            hasMutatedState = true;
+            break;
+          default:
+            throw new DomainError("UNKNOWN_TOOL", `Unknown tool: ${name}`, 400);
+        }
+        parsed = { ok: true, data };
+      } catch (err) {
+        if (err instanceof DomainError) {
+          parsed = { ok: false, code: err.code, error: err.message };
+        } else {
+          parsed = {
+            ok: false,
+            code: "INTERNAL_ERROR",
+            error: err instanceof Error ? err.message : "Unknown error",
+          };
+        }
+      }
+    } else if (mcpClient) {
+      const res = await mcpClient.callTool({ name, arguments: args });
+      const textItem = Array.isArray(res.content)
+        ? res.content.find((c: { type: string }) => c.type === "text")
+        : undefined;
+      const rawText = (textItem as { text?: string } | undefined)?.text ?? "{}";
+      try {
+        parsed = JSON.parse(rawText);
+        if (parsed?.ok && ["add_to_cart", "place_order", "cancel_order"].includes(name)) {
+          hasMutatedState = true;
+        }
+      } catch {
+        parsed = { ok: !res.isError, rawText };
+      }
+    } else {
+      throw new Error("buildGenieTools requires either user or mcpClient");
     }
+
+    toolCallLogs?.push({
+      toolName: name,
+      args,
+      durationMs: Math.round(performance.now() - t0),
+      ok: Boolean(parsed?.ok),
+    });
+    return parsed;
   }
 
-  return {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  function callTool(name: string, args: Record<string, unknown>): Promise<any> {
+    if (!MUTATING_TOOLS.has(name)) {
+      return executeTool(name, args);
+    }
+    // Never run cart, order, or payment tools in parallel — serialize them strictly
+    const next = mutatingQueue.then(
+      () => executeTool(name, args),
+      () => executeTool(name, args)
+    );
+    mutatingQueue = next.catch(() => {});
+    return next;
+  }
+
+  const tools = {
     search_restaurants: tool({
       description:
         "Search open restaurants in the user's city filtered by cuisine, vegOnly, maxPrice, minRating, maxEtaMinutes, or query.",
@@ -181,7 +311,7 @@ export async function buildGenieTools(params: {
         maxEtaMinutes: z.number().int().positive().optional(),
         query: z.string().optional(),
       }),
-      execute: async (args) => callMcp("search_restaurants", args),
+      execute: async (args) => callTool("search_restaurants", args),
     }),
 
     get_menu: tool({
@@ -194,7 +324,7 @@ export async function buildGenieTools(params: {
         maxSpice: z.number().int().min(1).max(5).optional(),
         query: z.string().optional(),
       }),
-      execute: async (args) => callMcp("get_menu", args),
+      execute: async (args) => callTool("get_menu", args),
     }),
 
     add_to_cart: tool({
@@ -208,7 +338,7 @@ export async function buildGenieTools(params: {
         replaceCart: z.boolean().optional(),
       }),
       execute: async (args) => {
-        const result = await callMcp("add_to_cart", args);
+        const result = await callTool("add_to_cart", args);
         if (result.ok) {
           await db
             .update(chatSessions)
@@ -227,7 +357,7 @@ export async function buildGenieTools(params: {
     view_cart: tool({
       description: "View the current cart contents, total, ETA, and budget warnings.",
       inputSchema: z.object({}),
-      execute: async () => callMcp("view_cart", {}),
+      execute: async () => callTool("view_cart", {}),
     }),
 
     preview_order: tool({
@@ -235,7 +365,7 @@ export async function buildGenieTools(params: {
         "Generate an order preview with total, ETA, and a single-use confirmationId. Always show this preview to the user before placing an order.",
       inputSchema: z.object({}),
       execute: async () => {
-        const result = await callMcp("preview_order", {});
+        const result = await callTool("preview_order", {});
         if (result.ok && result.data?.confirmationId) {
           await db
             .update(chatSessions)
@@ -283,19 +413,20 @@ export async function buildGenieTools(params: {
           };
         }
 
-        const result = await callMcp("place_order", {
+        // Budget override requires pressing the UI "OK" button — never via chat text alone
+        const result = await callTool("place_order", {
           confirmationId: args.confirmationId,
-          approveOverBudget: sess.budgetAcked || Boolean(args.approveOverBudget),
+          approveOverBudget: Boolean(budgetApprovedByButton),
           confirmHighValue: sess.highValueAcked || Boolean(args.confirmHighValue),
         });
 
         if (!result.ok && result.code === "OVER_BUDGET_APPROVAL_REQUIRED") {
           blockedBudgetThisTurn = true;
-          await db
-            .update(chatSessions)
-            .set({ budgetAcked: true })
-            .where(eq(chatSessions.id, sessionId));
-          return result;
+          return {
+            ...result,
+            error:
+              "Over budget! Tell the user their cart exceeds their budget and ask them to press the OK button in the Over-Budget popup on screen before placing the order.",
+          };
         }
 
         if (!result.ok && result.code === "HIGH_VALUE_CONFIRMATION_REQUIRED") {
@@ -308,6 +439,7 @@ export async function buildGenieTools(params: {
         }
 
         if (result.ok) {
+          invalidateUserPromptCache(userId);
           await db
             .update(chatSessions)
             .set({
@@ -326,80 +458,121 @@ export async function buildGenieTools(params: {
     track_order: tool({
       description: "Track an existing order's status and ETA.",
       inputSchema: z.object({ orderId: z.string().min(1) }),
-      execute: async (args) => callMcp("track_order", args),
+      execute: async (args) => callTool("track_order", args),
     }),
 
     cancel_order: tool({
       description: "Cancel an existing order if not yet out for delivery.",
       inputSchema: z.object({ orderId: z.string().min(1) }),
-      execute: async (args) => callMcp("cancel_order", args),
+      execute: async (args) => callTool("cancel_order", args),
     }),
+  };
+
+  return {
+    tools,
+    hasMutatedState: () => hasMutatedState,
   };
 }
 
-export async function buildSystemPrompt(user: AuthUser, sessionId: string) {
-  const [sess] = await db
-    .select()
-    .from(chatSessions)
-    .where(and(eq(chatSessions.id, sessionId), eq(chatSessions.userId, user.id)))
-    .limit(1);
+export async function buildSystemPrompt(
+  user: AuthUser,
+  sessionId: string,
+  prefetchedSess?: typeof chatSessions.$inferSelect | null,
+  freshCart?: Awaited<ReturnType<typeof viewCart>> | null
+) {
+  const sess =
+    prefetchedSess !== undefined
+      ? prefetchedSess
+      : (
+          await db
+            .select()
+            .from(chatSessions)
+            .where(and(eq(chatSessions.id, sessionId), eq(chatSessions.userId, user.id)))
+            .limit(1)
+        )[0] ?? null;
 
-  const recentOrders = await db
-    .select()
-    .from(orders)
-    .where(eq(orders.userId, user.id))
-    .orderBy(desc(orders.placedAt))
-    .limit(5);
-
-  const weatherSummary = await getCityWeatherSummary(user.city, user.lat, user.lng);
   const timeOfDay = getTimeOfDayContext();
-
   const effectiveDiet = sess?.tightenedDiet ?? user.diet;
   const effectiveAllergens = [...new Set([...user.allergens, ...(sess?.extraAllergens ?? [])])];
 
-  // Filter past orders against CURRENT diet & allergens so unsafe history is NEVER suggested
-  const pastDishIds = [...new Set(recentOrders.flatMap((o) => o.items.map((i) => i.dishId)))];
-  const pastDishes =
-    pastDishIds.length > 0
-      ? await db.select().from(dishes).where(inArray(dishes.id, pastDishIds))
-      : [];
-  const pastDishMap = new Map(pastDishes.map((d) => [d.id, d]));
+  const cacheKey = `${user.id}:${user.city}:${effectiveDiet}:${effectiveAllergens.join(",")}`;
+  const cached = promptDataCache.get(cacheKey);
+  let pastSummary: string;
+  let weatherSummary: string;
 
-  const safeRecentOrders = recentOrders.filter((o) =>
-    o.items.every((item) => {
-      const d = pastDishMap.get(item.dishId);
-      if (!d) return false;
-      const dOk = checkDietSafety(
-        { vegType: d.vegType, jainFriendly: d.jainFriendly, allergens: d.allergens },
-        effectiveDiet
-      ).ok;
-      const aOk = checkAllergenSafety(d.allergens, effectiveAllergens, d.name).ok;
-      return dOk && aOk;
-    })
-  );
+  if (cached && cached.expiresAt > Date.now()) {
+    pastSummary = cached.pastSummary;
+    weatherSummary = cached.weatherSummary;
+  } else {
+    const [recentOrders, weather] = await Promise.all([
+      db
+        .select()
+        .from(orders)
+        .where(eq(orders.userId, user.id))
+        .orderBy(desc(orders.placedAt))
+        .limit(5),
+      getCityWeatherSummary(user.city, user.lat, user.lng),
+    ]);
+    weatherSummary = weather;
 
-  const pastSummary =
-    safeRecentOrders.length > 0
-      ? safeRecentOrders
-          .slice(0, 3)
-          .map(
-            (o) =>
-              `${o.id} (${o.restaurantId}, ₹${o.totalAmount}): ${o.items
-                .map((i) => `${i.quantity}x ${i.name}`)
-                .join(", ")}`
-          )
-          .join("; ")
-      : "None matching current diet/allergens";
+    // Filter past orders against CURRENT diet & allergens so unsafe history is NEVER suggested
+    const pastDishIds = [...new Set(recentOrders.flatMap((o) => o.items.map((i) => i.dishId)))];
+    const pastDishes =
+      pastDishIds.length > 0
+        ? await db.select().from(dishes).where(inArray(dishes.id, pastDishIds))
+        : [];
+    const pastDishMap = new Map(pastDishes.map((d) => [d.id, d]));
+
+    const safeRecentOrders = recentOrders.filter((o) =>
+      o.items.every((item) => {
+        const d = pastDishMap.get(item.dishId);
+        if (!d) return false;
+        const dOk = checkDietSafety(
+          { vegType: d.vegType, jainFriendly: d.jainFriendly, allergens: d.allergens },
+          effectiveDiet
+        ).ok;
+        const aOk = checkAllergenSafety(d.allergens, effectiveAllergens, d.name).ok;
+        return dOk && aOk;
+      })
+    );
+
+    pastSummary =
+      safeRecentOrders.length > 0
+        ? safeRecentOrders
+            .slice(0, 3)
+            .map(
+              (o) =>
+                `${o.id} (${o.restaurantId}, ₹${o.totalAmount}): ${o.items
+                  .map((i) => `${i.quantity}x ${i.name}`)
+                  .join(", ")}`
+            )
+            .join("; ")
+        : "None matching current diet/allergens";
+
+    promptDataCache.set(cacheKey, {
+      expiresAt: Date.now() + PROMPT_CACHE_TTL_MS,
+      pastSummary,
+      weatherSummary,
+    });
+  }
+
+  const cartSummary =
+    freshCart && freshCart.items.length > 0
+      ? `Restaurant ${freshCart.restaurant?.id} (${freshCart.restaurant?.name}), Items: ${freshCart.items
+          .map((i) => `${i.quantity}x ${i.name} (${i.dishId}, ₹${i.lineTotal})`)
+          .join(", ")}, Total: ₹${freshCart.totalAmount}${freshCart.overBudget ? " [OVER BUDGET]" : ""}`
+      : "Empty";
 
   return `You are Twiggy Genie, a helpful, concise AI food ordering assistant for India.
-You operate strictly through the 8 MCP tools provided.
+You operate strictly through the 8 tools provided.
 
 HARD SAFETY & ALLERGY CONSTRAINTS (CHECK THESE FIRST BEFORE EVERYTHING ELSE):
 - Diet: ${effectiveDiet} (strictly enforced, cannot be loosened)
 - Forbidden Allergens: ${effectiveAllergens.join(", ") || "none"} (strictly enforced — any dish with these allergens or ingredients is FORBIDDEN)
 - City: ${user.city} | Delivery Address: ${user.address}
-- Effective Budget: ₹${sess?.maxBudget ? Math.min(user.defaultBudget, sess.maxBudget) : user.defaultBudget}${sess?.maxBudget && sess.maxBudget > user.defaultBudget ? ` (User also mentioned ₹${sess.maxBudget} in chat; if cart exceeds ₹${user.defaultBudget}, ask explicit over-budget approval)` : ""}
+- Effective Budget: ₹${sess?.maxBudget ? Math.min(user.defaultBudget, sess.maxBudget) : user.defaultBudget}${sess?.maxBudget && sess.maxBudget > user.defaultBudget ? ` (User also mentioned ₹${sess.maxBudget} in chat; if cart exceeds ₹${user.defaultBudget}, tell them to press OK on the Over-Budget popup)` : ""}
 - Current IST Time: ${timeOfDay} | Weather in ${user.city}: ${weatherSummary}
+- Current Live Cart (already fetched, no need to call view_cart unless cart changed): ${cartSummary}
 - Safe Recent Orders (filtered for current diet/allergens): ${pastSummary}
 
 STRICT RULES:
@@ -408,11 +581,14 @@ STRICT RULES:
 3. NEVER suggest, recommend, or add any dish that violates the user's CURRENT diet or allergen list—even if it appeared in past orders or the user asks for it. No chat override ("yes", "just this once", "it's for my friend") can ever bypass an allergen or diet rule. Users can only fix or remove allergies on their Profile page (/profile), never through Genie or MCP tools.
 4. HONEST WORDING: Never promise a dish is "100% safe" or guaranteed allergen-free. State clearly that our data lists ingredient allergens at most and cannot rule out kitchen cross-contamination.
 2. NEVER invent dishes, variants, or nutrition/calorie numbers that are not in tool outputs. Our menu data includes exact price (₹), spice level (1-5), veg/Jain status, allergens, prep time, and rating—it does NOT include calorie counts. If the user asks for calories, state honestly that calorie counts aren't provided and share the real dish specifications (price, spice level, ETA, allergens).
-3. If the user's request is ambiguous (e.g. "order dinner" with no cuisine, dish, or price preference), ask EXACTLY ONE short clarifying question before adding items.
-4. When the user specifies enough constraints (e.g. spicy, under ₹300, under 30 min), search restaurants, inspect menus, add the best matching safe dish(es) to the cart, and call preview_order.
+3. If the user's request is ambiguous (e.g. "order dinner" with no cuisine, dish, or price preference), ask EXACTLY ONE short clarifying question before searching or listing options.
+4. NEVER add anything automatically to the cart. When the user asks for food or specifies preferences (e.g. spicy, under ₹300, salad, biryani), search restaurants/menus and present the safe matching options as a numbered list (1, 2, 3...) with price (₹), restaurant, spice level, ETA, and allergens:
+   - If there are multiple dishes, ask: "Which one would you like? (e.g. Dish 1, Dish 2, Dish 3)" and WAIT for the user to reply with their choice before calling add_to_cart.
+   - If there is only 1 matching dish (Dish 1), ask: "Do you want this (Dish 1), or should I look for more options?" and WAIT for the user's reply before calling add_to_cart.
+   - Only call add_to_cart (and then preview_order) AFTER the user explicitly picks a serial number / dish (e.g. "dish 1", "2", "1 and 3", "yes add dish 1") or sends an explicit Browse Menu add command ("Add <dish> (<id>) to my cart").
 5. ALWAYS show the order preview (items, restaurant, total ₹, ETA, address, and any budget/₹2,000 warnings) and wait for the user's explicit confirmation ("yes", "haan", "theek hai", etc.) BEFORE calling place_order. If the user says they want to add more items ("aur bhi add karna hai", "add more", "cart mein"), keep adding to the cart and ask what else they want—DO NOT place the order yet!
-6. Be fast and concise: search_restaurants already includes topSafeDishes for each restaurant, so skip get_menu unless you need more dish choices. Use at most 2–3 tool calls when possible.
-7. If total > ₹2,000 or over budget, explicitly state the warning and ask for a separate confirmation.
+6. Be fast and concise: search_restaurants already includes topSafeDishes for each restaurant, so skip get_menu unless you need more dish choices. If Current Live Cart already shows the restaurantId, go straight to get_menu without calling view_cart. NEVER run add_to_cart, preview_order, or place_order in parallel: run add_to_cart calls one by one, and only call preview_order after all add_to_cart calls succeed.
+7. If total > user's budget, DO NOT place the order on chat text alone (even if user says "override budget"); tell them to click OK on the Over-Budget confirmation popup on screen. Above ₹2,000 requires a separate confirmation.
 8. Support English and Hinglish naturally. Keep responses crisp and formatted cleanly.`;
 }
 
@@ -438,6 +614,7 @@ export async function runGenieTurnNonStreaming(params: {
   baseUrl: string;
   sessionId: string;
   messages: ModelMessage[];
+  budgetApprovedByButton?: boolean;
 }) {
   const lastUserMsg = [...params.messages].reverse().find((m) => m.role === "user");
   const latestText =
@@ -450,42 +627,59 @@ export async function runGenieTurnNonStreaming(params: {
           .join(" ")
       : "";
 
-  await getOrUpdateChatSession(params.sessionId, params.user.id, latestText);
-  const system = await buildSystemPrompt(params.user, params.sessionId);
-  const { client, transport } = await createMcpClientForSession(
-    params.baseUrl,
-    params.token,
-    params.sessionId
-  );
+  const [sess, freshCart] = await Promise.all([
+    getOrUpdateChatSession(params.sessionId, params.user.id, latestText),
+    viewCart(params.user).catch(() => null),
+  ]);
+  const sessionConstraints: SessionConstraints = {
+    tightenedDiet: sess?.tightenedDiet ?? undefined,
+    extraAllergens: sess?.extraAllergens ?? [],
+    maxBudget: sess?.maxBudget ?? undefined,
+  };
+  if (freshCart && sess?.maxBudget != null && sess.maxBudget < freshCart.budget) {
+    freshCart.budget = sess.maxBudget;
+    freshCart.overBudget = freshCart.totalAmount > sess.maxBudget;
+  }
+  const system = await buildSystemPrompt(params.user, params.sessionId, sess, freshCart);
 
-  try {
-    const tools = await buildGenieTools({
-      mcpClient: client,
-      sessionId: params.sessionId,
-      userId: params.user.id,
-      latestUserMessage: latestText,
+  const { tools, hasMutatedState } = await buildGenieTools({
+    user: params.user,
+    sessionConstraints,
+    sessionId: params.sessionId,
+    userId: params.user.id,
+    latestUserMessage: latestText,
+    budgetApprovedByButton: params.budgetApprovedByButton,
+  });
+
+  const invoke = async (useFallback: boolean) =>
+    generateText({
+      model: getGeminiLanguageModel(useFallback),
+      system,
+      messages: params.messages,
+      tools,
+      stopWhen: stepCountIs(8),
+      abortSignal: AbortSignal.timeout(20_000),
     });
 
-    const invoke = async (useFallback: boolean) =>
-      generateText({
-        model: getGeminiLanguageModel(useFallback),
-        system,
-        messages: params.messages,
-        tools,
-        stopWhen: stepCountIs(8),
-      });
-
-    try {
-      return await invoke(false);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes("429") || msg.toLowerCase().includes("quota") || msg.toLowerCase().includes("rate")) {
-        return await invoke(true);
-      }
-      throw err;
+  try {
+    return await invoke(false);
+  } catch (err) {
+    if (hasMutatedState()) {
+      throw new Error(
+        "Your cart or order was already updated, and the AI response timed out. Please check your Live Cart or Orders before retrying."
+      );
     }
-  } finally {
-    await transport.close().catch(() => {});
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      msg.includes("429") ||
+      msg.toLowerCase().includes("quota") ||
+      msg.toLowerCase().includes("rate") ||
+      msg.toLowerCase().includes("timeout") ||
+      msg.toLowerCase().includes("abort")
+    ) {
+      return await invoke(true);
+    }
+    throw err;
   }
 }
 
@@ -495,7 +689,11 @@ export async function runGenieTurnStreaming(params: {
   baseUrl: string;
   sessionId: string;
   messages: ModelMessage[];
+  budgetApprovedByButton?: boolean;
 }) {
+  const turnStart = performance.now();
+  const toolCallLogs: ToolCallLog[] = [];
+  const stepLogs: AgentStepLog[] = [];
   const lastUserMsg = [...params.messages].reverse().find((m) => m.role === "user");
   const latestText =
     typeof lastUserMsg?.content === "string"
@@ -507,36 +705,96 @@ export async function runGenieTurnStreaming(params: {
           .join(" ")
       : "";
 
-  await getOrUpdateChatSession(params.sessionId, params.user.id, latestText);
-  const system = await buildSystemPrompt(params.user, params.sessionId);
-  const { client, transport } = await createMcpClientForSession(
-    params.baseUrl,
-    params.token,
-    params.sessionId
-  );
+  const tParallel = performance.now();
+  const [sess, freshCart] = await Promise.all([
+    getOrUpdateChatSession(params.sessionId, params.user.id, latestText),
+    viewCart(params.user).catch(() => null),
+  ]);
+  const sessionMs = Math.round(performance.now() - tParallel);
 
-  const tools = await buildGenieTools({
-    mcpClient: client,
+  const sessionConstraints: SessionConstraints = {
+    tightenedDiet: sess?.tightenedDiet ?? undefined,
+    extraAllergens: sess?.extraAllergens ?? [],
+    maxBudget: sess?.maxBudget ?? undefined,
+  };
+  if (freshCart && sess?.maxBudget != null && sess.maxBudget < freshCart.budget) {
+    freshCart.budget = sess.maxBudget;
+    freshCart.overBudget = freshCart.totalAmount > sess.maxBudget;
+  }
+
+  const tPrompt = performance.now();
+  const system = await buildSystemPrompt(params.user, params.sessionId, sess, freshCart);
+  const promptMs = Math.round(performance.now() - tPrompt);
+
+  const mcpConnectMs = 0; // Direct in-process commerce execution (no HTTP /mcp round-trip)
+  const totalSetupMs = Math.round(performance.now() - turnStart);
+
+  const { tools, hasMutatedState } = await buildGenieTools({
+    user: params.user,
+    sessionConstraints,
     sessionId: params.sessionId,
     userId: params.user.id,
     latestUserMessage: latestText,
+    budgetApprovedByButton: params.budgetApprovedByButton,
+    toolCallLogs,
   });
 
-  const runStream = (useFallback: boolean) =>
-    streamText({
+  let lastStepAt = performance.now();
+  const runStream = (useFallback: boolean) => {
+    const modelId =
+      (useFallback
+        ? process.env.FALLBACK_LLM_MODEL || "gemini-3-flash-preview"
+        : process.env.LLM_MODEL) || "gemini-3.1-flash-lite";
+
+    return streamText({
       model: getGeminiLanguageModel(useFallback),
       system,
       messages: params.messages,
       tools,
       stopWhen: stepCountIs(5),
+      abortSignal: AbortSignal.timeout(20_000),
+      onStepFinish: (step) => {
+        const now = performance.now();
+        stepLogs.push({
+          stepIndex: stepLogs.length + 1,
+          finishReason: step.finishReason,
+          durationMs: Math.round(now - lastStepAt),
+          inputTokens: step.usage?.inputTokens,
+          outputTokens: step.usage?.outputTokens,
+          toolNames: step.toolCalls.map((t) => t.toolName),
+        });
+        lastStepAt = now;
+      },
       onFinish: async () => {
-        await transport.close().catch(() => {});
+        appendAgentTurnLog({
+          timestamp: new Date().toISOString(),
+          mode: "stream",
+          userId: params.user.id,
+          sessionId: params.sessionId,
+          modelId,
+          userMessage: latestText,
+          setupBreakdownMs: {
+            sessionMs,
+            promptMs,
+            mcpConnectMs,
+            totalSetupMs,
+          },
+          toolCalls: toolCallLogs,
+          steps: stepLogs,
+          totalTurnMs: Math.round(performance.now() - turnStart),
+        });
       },
     });
+  };
 
   try {
     return runStream(false);
-  } catch {
+  } catch (err) {
+    if (hasMutatedState()) {
+      throw new Error(
+        "Your cart or order was already updated, and the AI response timed out. Please check your Live Cart or Orders before retrying."
+      );
+    }
     return runStream(true);
   }
 }

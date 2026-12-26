@@ -30,15 +30,17 @@ html {
   scrollbar-gutter: stable;
 }
 
-/* Very thin, minimal scrollbar across page and inner scroll containers */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: rgba(23, 23, 28, 0.22) transparent;
+/* Super thin, arrow-free scrollbar across page and inner scroll containers */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(23, 23, 28, 0.22) transparent;
+  }
 }
 
 *::-webkit-scrollbar {
-  width: 4px;
-  height: 4px;
+  width: 3px;
+  height: 3px;
 }
 
 *::-webkit-scrollbar-track {
@@ -46,16 +48,18 @@ html {
 }
 
 *::-webkit-scrollbar-thumb {
-  background: rgba(23, 23, 28, 0.22);
+  background: rgba(23, 23, 28, 0.24);
   border-radius: 9999px;
 }
 
 *::-webkit-scrollbar-thumb:hover {
-  background: rgba(23, 23, 28, 0.42);
+  background: rgba(23, 23, 28, 0.44);
 }
 
 *::-webkit-scrollbar-button {
   display: none;
+  width: 0;
+  height: 0;
 }
 
 body {
@@ -133,33 +137,84 @@ button:focus-visible,
 }
 
 .tilt-card {
-  --ratio-x: 0;
-  --ratio-y: 0;
-  --tilt-lift: 0px;
-  --tilt-deg: 7deg;
-  position: relative;
-  transform-origin: center center;
-  transform-style: preserve-3d;
-  transform: perspective(750px) rotateX(calc(var(--ratio-y) * calc(var(--tilt-deg) * -1))) rotateY(calc(var(--ratio-x) * var(--tilt-deg))) translate3d(calc(var(--ratio-x) * 4px), calc(var(--ratio-y) * 4px + var(--tilt-lift)), 0);
-  transition:
-    transform 780ms cubic-bezier(0.4, 0, 0.2, 1),
-    box-shadow 780ms cubic-bezier(0.4, 0, 0.2, 1),
-    border-color 700ms cubic-bezier(0.4, 0, 0.2, 1);
+  position: relative !important;
+  overflow: hidden !important;
+  transform: perspective(700px)
+    rotateX(calc(var(--ratio-y, 0) * -14deg))
+    rotateY(calc(var(--ratio-x, 0) * 14deg)) !important;
+  transition: transform 0.12s ease-out !important;
 }
 
-.tilt-panel {
-  --tilt-deg: 2deg;
+.card-shine {
+  position: absolute;
+  top: -50%;
+  left: -60%;
+  width: 35%;
+  height: 200%;
+  background: linear-gradient(90deg, transparent,
+    rgba(255, 255, 255, 0.7), transparent);
+  transform: rotate(25deg);
+  pointer-events: none;
+  z-index: 50;
+  opacity: 0;
+}
+
+.tilt-card:hover .card-shine {
+  animation: card-shine 1.5s ease-out 1 !important;
+}
+
+@keyframes card-shine {
+  0%   { left: -60%; opacity: 1; }
+  100% { left: 140%; opacity: 1; }
+}
+
+.orb-btn {
+  --glow-color: 52, 142, 150;
+  position: relative;
+  width: 40px;
+  height: 40px;
+  border: none;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  cursor: pointer;
+  color: #fff;
+  font-size: 22px;
+  line-height: 1;
+  background: rgb(var(--glow-color));
+  box-shadow:
+    inset 0 0 8px rgba(255, 255, 255, 0.4),
+    0 0 14px rgba(var(--glow-color), 0.45);
+  transition: transform 0.3s ease, box-shadow 0.3s ease;
+}
+
+.orb-btn::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -150%;
+  width: 50%;
+  height: 100%;
+  background: linear-gradient(to right, transparent,
+    rgba(255, 255, 255, 0.35), transparent);
+  transform: skewX(-25deg);
+  pointer-events: none;
+}
+
+.orb-btn:hover { transform: scale(1.08); }
+.orb-btn:hover::after { animation: orb-shimmer 0.8s ease-out forwards; }
+.orb-btn:active { transform: scale(0.92); }
+.orb-btn:disabled { opacity: 0.6; cursor: wait; }
+
+@keyframes orb-shimmer {
+  to { left: 200%; }
 }
 
 @media (hover: hover) and (pointer: fine) {
   .tilt-card:hover {
-    --tilt-lift: -6px;
     z-index: 20;
     will-change: transform;
-    transition:
-      transform 420ms cubic-bezier(0.22, 1, 0.36, 1),
-      box-shadow 720ms cubic-bezier(0.4, 0, 0.2, 1),
-      border-color 650ms cubic-bezier(0.4, 0, 0.2, 1);
     box-shadow:
       0 0 14px rgba(255, 255, 255, 0.56),
       0 0 24px rgba(76, 110, 230, 0.24),
@@ -233,32 +288,7 @@ button:focus-visible,
   opacity: 1;
 }
 
-.tilt-card::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  border-radius: inherit;
-  opacity: 0;
-  background:
-    radial-gradient(
-      95px circle at calc(50% + var(--ratio-x) * 42%) calc(50% + var(--ratio-y) * 42%),
-      rgba(255, 255, 255, 0.32),
-      rgba(255, 255, 255, 0.1) 45%,
-      transparent 75%
-    ),
-    linear-gradient(
-      135deg,
-      rgba(255, 255, 255, 0.18) 0%,
-      transparent 40%,
-      rgba(255, 255, 255, 0.08) 100%
-    );
-  transition: opacity 720ms cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.tilt-card:hover::after {
-  opacity: 1;
-}
+/* removed .tilt-card::after in favor of .card-shine */
 
 .glass-hover-panel {
   background: rgba(17, 17, 22, 0.46);
@@ -334,8 +364,30 @@ button:focus-visible,
   }
 }
 
+@keyframes scooterCruise {
+  0% {
+    transform: translate3d(-125%, 0px, 0) rotate(-1deg);
+  }
+  20% {
+    transform: translate3d(-60%, -2.5px, 0) rotate(0.5deg);
+  }
+  45% {
+    transform: translate3d(5%, 0px, 0) rotate(-0.8deg);
+  }
+  70% {
+    transform: translate3d(65%, -2.5px, 0) rotate(0.4deg);
+  }
+  100% {
+    transform: translate3d(135%, 0px, 0) rotate(-1deg);
+  }
+}
+
 .scooter-ride-away {
   animation: scooterRunAway 2.8s cubic-bezier(0.32, 0, 0.65, 0.15) forwards;
+}
+
+.scooter-cruise {
+  animation: scooterCruise 2.4s linear infinite;
 }
 
 .road-dash {
@@ -370,7 +422,7 @@ button:focus-visible,
   }
 }
 
-.page-transition {
+html:not([data-vt-supported="true"]) .page-transition {
   animation: pageTransitionEnter 350ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -399,11 +451,13 @@ html.vt-active .page-transition {
 }
 
 ::view-transition-old(page-content) {
-  animation: pageTransitionOut 200ms cubic-bezier(0.4, 0, 1, 1) both;
+  animation: pageTransitionOut 100ms ease-out both;
+  mix-blend-mode: normal;
 }
 
 ::view-transition-new(page-content) {
-  animation: pageTransitionEnter 350ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: pageTransitionEnter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  mix-blend-mode: normal;
 }
 
 img[data-img-loading="true"] {
@@ -491,22 +545,22 @@ img[data-img-loaded="true"] {
 @keyframes slowGlow {
   0%,
   100% {
-    box-shadow: 0 0 0 1px rgba(0, 60, 51, 0.14), 0 0 6px rgba(0, 60, 51, 0.08);
+    box-shadow: 0 0 0 1px rgba(0, 60, 51, 0.14), 0 0 4px rgba(0, 60, 51, 0.08);
     background-color: rgba(237, 252, 233, 0.35);
-    opacity: 0.42;
+    opacity: 0.34;
   }
   50% {
     box-shadow:
-      0 0 0 1px rgba(0, 60, 51, 0.45),
-      0 0 22px rgba(16, 185, 129, 0.42),
-      0 0 38px rgba(0, 60, 51, 0.22);
-    background-color: rgba(237, 252, 233, 0.95);
+      0 0 0 1px rgba(16, 185, 129, 0.65),
+      0 0 24px rgba(16, 185, 129, 0.55),
+      0 0 42px rgba(0, 60, 51, 0.25);
+    background-color: rgba(237, 252, 233, 0.98);
     opacity: 1;
   }
 }
 
 .finding-glow {
-  animation: slowGlow 3.2s ease-in-out infinite;
+  animation: slowGlow 2.6s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -517,7 +571,6 @@ img[data-img-loaded="true"] {
     animation-iteration-count: 1 !important;
     scroll-behavior: auto !important;
   }
-  .tilt-card,
   .order-card-hover,
   .card-img-zoom,
   .glass-hover-panel,

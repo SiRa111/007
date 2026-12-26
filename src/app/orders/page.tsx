@@ -3,7 +3,6 @@
 import { useEffect, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
-import { Navbar } from "@/components/Navbar";
 import { Reveal } from "@/components/Reveal";
 
 interface OrderRecord {
@@ -85,7 +84,6 @@ export default function OrdersPage() {
 
   return (
     <div className="min-h-screen bg-white">
-      <Navbar userEmail={userEmail} />
       <main className="mx-auto max-w-4xl px-4 py-12 sm:px-6">
         <p className="font-mono-label text-xs uppercase text-[#75758a]">LIVE ORDER TRACKING</p>
         <h1 className="mt-2 font-display text-4xl text-[#17171c]">Your Orders</h1>

@@ -7,8 +7,6 @@ import { useRouter } from "next/navigation";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, isToolUIPart } from "ai";
 import { Mic, MicOff, Send, Store, ChevronDown, ChevronUp, RotateCcw, Search, X } from "lucide-react";
-import { Navbar } from "@/components/Navbar";
-import { tiltHandlers } from "@/components/TiltLink";
 import { getDishImage, getRestaurantImage } from "@/lib/cuisine-images";
 
 interface CartState {
@@ -127,7 +125,12 @@ export default function GeniePage() {
   const [micOn, setMicOn] = useState(false);
   const [micError, setMicError] = useState<string | null>(null);
 
-  const [liveOrderStatus, setLiveOrderStatus] = useState<string | null>(null);
+  const [orderPlacedModal, setOrderPlacedModal] = useState<{
+    id: string;
+    restaurantName: string;
+    etaMinutes: number;
+    totalAmount?: number;
+  } | null>(null);
   const [showBrowse, setShowBrowse] = useState(false);
   const [browseSwitching, setBrowseSwitching] = useState(false);
   const [restaurants, setRestaurants] = useState<RestaurantCard[]>([]);
@@ -141,11 +144,20 @@ export default function GeniePage() {
   const savedScrollYRef = useRef(0);
   const wasRestSelectedRef = useRef(false);
   const menuCacheRef = useRef<Record<string, DishCard[]>>({});
-  const [budgetApprovedTotal, setBudgetApprovedTotal] = useState<number | null>(null);
-  const [orderDispatched, setOrderDispatched] = useState<{
-    orderId: string;
+  const [budgetApprovedInSession, setBudgetApprovedInSession] = useState(false);
+  const [overBudgetPopupOpen, setOverBudgetPopupOpen] = useState(false);
+  const [cartBusyDishId, setCartBusyDishId] = useState<string | null>(null);
+  const [cartActionError, setCartActionError] = useState<string | null>(null);
+  const [cartToast, setCartToast] = useState<string | null>(null);
+  const cartToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [activeOrder, setActiveOrder] = useState<{
+    id: string;
     restaurantName: string;
+    status: string;
+    etaMinutes: number;
+    totalAmount?: number;
   } | null>(null);
+  const orderSseRef = useRef<EventSource | null>(null);
 
   // Refs for continuous live SpeechRecognition
   const micActiveRef = useRef(false);
@@ -180,9 +192,12 @@ export default function GeniePage() {
     () =>
       new DefaultChatTransport({
         api: "/api/chat",
-        body: { sessionId },
+        body: {
+          sessionId,
+          budgetApprovedByButton: budgetApprovedInSession,
+        },
       }),
-    [sessionId]
+    [sessionId, budgetApprovedInSession]
   );
 
   const { messages, setMessages, sendMessage, status, error } = useChat({
@@ -192,16 +207,50 @@ export default function GeniePage() {
       refreshCart();
       for (const part of message.parts) {
         if (isToolUIPart(part) && part.state === "output-available") {
-          const out = part.output as { ok?: boolean; data?: { order?: { id?: string; status?: string } } };
+          const out = part.output as {
+            ok?: boolean;
+            code?: string;
+            data?: {
+              overBudget?: boolean;
+              order?: {
+                id?: string;
+                status?: string;
+                etaMinutes?: number;
+                totalAmount?: number;
+              };
+            };
+          };
+          if (out?.code === "OVER_BUDGET_APPROVAL_REQUIRED") {
+            setBudgetApprovedInSession(false);
+            if (userEmail && sessionId) {
+              try {
+                localStorage.removeItem(`twg_genie_budget_ok_${userEmail}_${sessionId}`);
+              } catch {
+                // Ignore storage errors
+              }
+            }
+            setOverBudgetPopupOpen(true);
+          } else if (out?.data?.overBudget && !budgetApprovedInSession) {
+            setOverBudgetPopupOpen(true);
+          }
           if (out?.ok && out?.data?.order?.id) {
-            startOrderSse(out.data.order.id);
-            setOrderDispatched({
-              orderId: out.data.order.id,
-              restaurantName: cartRef.current?.restaurant?.name ?? "Kitchen",
+            const ord = out.data.order;
+            const restName = cartRef.current?.restaurant?.name ?? "Kitchen";
+            setOverBudgetPopupOpen(false);
+            setActiveOrder({
+              id: ord.id!,
+              restaurantName: restName,
+              status: ord.status ?? "PLACED",
+              etaMinutes: ord.etaMinutes ?? 30,
+              totalAmount: ord.totalAmount,
             });
-            setTimeout(() => {
-              setOrderDispatched(null);
-            }, 3400);
+            setOrderPlacedModal({
+              id: ord.id!,
+              restaurantName: restName,
+              etaMinutes: ord.etaMinutes ?? 30,
+              totalAmount: ord.totalAmount,
+            });
+            startOrderSse(ord.id!);
           }
         }
       }
@@ -212,10 +261,81 @@ export default function GeniePage() {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, status]);
 
-  async function refreshCart() {
-    const res = await fetch("/api/cart");
+  async function refreshCart(resetBudget = false) {
+    const res = await fetch(
+      `/api/cart?sessionId=${encodeURIComponent(sessionId)}${resetBudget ? "&resetBudget=1" : ""}`
+    );
     if (res.ok) {
-      setCart(await res.json());
+      const nextCart: CartState = await res.json();
+      setCart(nextCart);
+      return nextCart;
+    }
+    return null;
+  }
+
+  function showCartToast(message: string) {
+    setCartToast(message);
+    if (cartToastTimerRef.current) {
+      clearTimeout(cartToastTimerRef.current);
+    }
+    cartToastTimerRef.current = setTimeout(() => {
+      setCartToast(null);
+    }, 2200);
+  }
+
+  async function handleQuickCart(
+    dishId: string,
+    nextAction: "add" | "set_quantity" | "remove",
+    nextQty: number
+  ) {
+    if (cartBusyDishId) return;
+    const prevCart = cart;
+    const prevQty = prevCart?.items.find((i) => i.dishId === dishId)?.quantity ?? 0;
+    setCartBusyDishId(dishId);
+    setCartActionError(null);
+    // Any cart change invalidates prior budget approval and stale previews.
+    setBudgetApprovedInSession(false);
+    setOverBudgetPopupOpen(false);
+    if (userEmail && sessionId) {
+      try {
+        localStorage.removeItem(`twg_genie_budget_ok_${userEmail}_${sessionId}`);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    try {
+      const res = await fetch("/api/cart", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          dishId,
+          action: nextAction,
+          quantity: nextQty,
+          sessionId,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setCart(prevCart);
+        setCartActionError(data.error || "Could not update cart.");
+        return;
+      }
+      setCart(data);
+      if (nextAction === "add" || (nextAction === "set_quantity" && nextQty > prevQty)) {
+        showCartToast("Added to cart");
+      } else if (nextAction === "remove" || nextQty <= 0) {
+        showCartToast("Removed from cart");
+      } else {
+        showCartToast("Updated cart");
+      }
+      if (data?.overBudget && data.totalAmount > data.budget) {
+        setOverBudgetPopupOpen(true);
+      }
+    } catch {
+      setCart(prevCart);
+      setCartActionError("Network error while updating cart.");
+    } finally {
+      setCartBusyDishId(null);
     }
   }
 
@@ -341,20 +461,75 @@ export default function GeniePage() {
   }, [browseQuery, showBrowse]);
 
   function startOrderSse(orderId: string) {
+    if (orderSseRef.current) {
+      orderSseRef.current.close();
+      orderSseRef.current = null;
+    }
     const es = new EventSource(`/api/orders/${orderId}/stream`);
+    orderSseRef.current = es;
     es.onmessage = (ev) => {
       try {
         const data = JSON.parse(ev.data);
         if (data.ok && data.order) {
-          setLiveOrderStatus(`${data.order.id}: ${data.order.status} (ETA ${data.order.etaMinutes}m)`);
-          if (data.order.status === "DELIVERED" || data.order.status === "CANCELLED") {
+          const ord = data.order as {
+            id: string;
+            status: string;
+            etaMinutes: number;
+            totalAmount?: number;
+            restaurant?: { name?: string };
+          };
+          if (ord.status === "DELIVERED" || ord.status === "CANCELLED") {
             es.close();
+            if (orderSseRef.current === es) {
+              orderSseRef.current = null;
+            }
+            setActiveOrder(null);
+          } else {
+            setActiveOrder((prev) => ({
+              id: ord.id,
+              restaurantName: ord.restaurant?.name ?? prev?.restaurantName ?? "Kitchen",
+              status: ord.status,
+              etaMinutes: ord.etaMinutes,
+              totalAmount: ord.totalAmount ?? prev?.totalAmount,
+            }));
           }
         }
       } catch {
         // ignore
       }
     };
+  }
+
+  async function refreshActiveOrder() {
+    try {
+      const res = await fetch("/api/orders");
+      if (!res.ok) return;
+      const data = await res.json();
+      const orders = (data.orders || []) as Array<{
+        id: string;
+        status: string;
+        etaMinutes: number;
+        totalAmount?: number;
+        restaurant?: { name?: string };
+      }>;
+      const ongoing = orders.find(
+        (o) => o.status !== "DELIVERED" && o.status !== "CANCELLED"
+      );
+      if (ongoing) {
+        setActiveOrder({
+          id: ongoing.id,
+          restaurantName: ongoing.restaurant?.name ?? "Kitchen",
+          status: ongoing.status,
+          etaMinutes: ongoing.etaMinutes,
+          totalAmount: ongoing.totalAmount,
+        });
+        startOrderSse(ongoing.id);
+      } else {
+        setActiveOrder(null);
+      }
+    } catch {
+      // ignore
+    }
   }
 
   // Persist chat messages per user across page refreshes
@@ -372,6 +547,23 @@ export default function GeniePage() {
   }, [messages, userEmail]);
 
   useEffect(() => {
+    // Hydrate cached user session & messages immediately on frame 1 so switching tabs has zero pop-in
+    try {
+      const cachedEmail = localStorage.getItem("twg_last_email");
+      if (cachedEmail) {
+        setUserEmail(cachedEmail);
+        const savedSess = localStorage.getItem(`twg_genie_sess_${cachedEmail}`);
+        if (savedSess) setSessionId(savedSess);
+        const savedMsgs = localStorage.getItem(`twg_genie_msgs_${cachedEmail}`);
+        if (savedMsgs) {
+          const parsed = JSON.parse(savedMsgs);
+          if (Array.isArray(parsed) && parsed.length > 0) setMessages(parsed);
+        }
+      }
+    } catch {
+      // ignore
+    }
+
     fetch("/api/profile")
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
@@ -384,11 +576,25 @@ export default function GeniePage() {
           const email = d.user.email as string;
           setUserEmail(email);
           try {
+            localStorage.setItem("twg_last_email", email);
             const savedSess = localStorage.getItem(`twg_genie_sess_${email}`);
+            const activeSessId = savedSess || sessionId;
             if (savedSess) {
               setSessionId(savedSess);
             } else {
               localStorage.setItem(`twg_genie_sess_${email}`, sessionId);
+            }
+            const navEntry = performance.getEntriesByType?.("navigation")?.[0] as
+              | PerformanceNavigationTiming
+              | undefined;
+            const isReload = navEntry?.type === "reload";
+            if (isReload) {
+              localStorage.removeItem(`twg_genie_budget_ok_${email}_${activeSessId}`);
+              setBudgetApprovedInSession(false);
+            } else if (
+              localStorage.getItem(`twg_genie_budget_ok_${email}_${activeSessId}`) === "1"
+            ) {
+              setBudgetApprovedInSession(true);
             }
             const savedMsgs = localStorage.getItem(`twg_genie_msgs_${email}`);
             if (savedMsgs) {
@@ -400,13 +606,21 @@ export default function GeniePage() {
           } catch {
             // ignore storage errors
           }
-          refreshCart();
+          const navEntry = performance.getEntriesByType?.("navigation")?.[0] as
+            | PerformanceNavigationTiming
+            | undefined;
+          refreshCart(navEntry?.type === "reload");
+          refreshActiveOrder();
         }
       })
       .finally(() => setAuthChecked(true));
 
     return () => {
       stopLiveMic();
+      if (orderSseRef.current) {
+        orderSseRef.current.close();
+        orderSseRef.current = null;
+      }
     };
   }, [router]);
 
@@ -421,6 +635,8 @@ export default function GeniePage() {
     interimTextRef.current = "";
     setInput("");
     setMessages([]);
+    setBudgetApprovedInSession(false);
+    setOverBudgetPopupOpen(false);
     setSessionId(nextSess);
     fetch("/api/cart/clear", { method: "POST" }).then(() => refreshCart()).catch(() => {});
   }
@@ -606,7 +822,6 @@ export default function GeniePage() {
   if (authChecked && !userEmail) {
     return (
       <div className="min-h-screen bg-white">
-        <Navbar />
         <main className="mx-auto max-w-xl px-6 py-20 text-center">
           <h1 className="font-display text-3xl text-[#17171c]">Sign in to chat with Twiggy Genie</h1>
           <p className="mt-3 text-sm text-[#616161]">
@@ -626,10 +841,12 @@ export default function GeniePage() {
   }
 
   return (
-    <div className="flex min-h-screen flex-col bg-white">
-      <Navbar userEmail={userEmail} />
+    <div className="flex min-h-screen flex-col bg-white lg:h-[calc(100dvh-73px)] lg:min-h-0 lg:overflow-hidden">
 
-      {cart?.overBudget && budgetApprovedTotal !== cart.totalAmount && (
+      {overBudgetPopupOpen &&
+        cart &&
+        cart.totalAmount > cart.budget &&
+        !budgetApprovedInSession && (
         <div
           role="dialog"
           aria-modal="true"
@@ -637,19 +854,20 @@ export default function GeniePage() {
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4"
         >
           <div className="w-full max-w-sm rounded-[22px] border border-[#e5e7eb] bg-white p-6 shadow-xl">
-            <p className="font-mono-label text-xs uppercase text-[#b30000]">BUDGET ALERT</p>
+            <p className="font-mono-label text-xs uppercase text-[#b30000]">GOING OVER BUDGET</p>
             <h2 className="mt-2 font-display text-2xl text-[#17171c]">
               You want to go over budget?
             </h2>
             <p className="mt-2 text-sm text-[#616161]">
               Your cart total (<strong>₹{cart.totalAmount}</strong>) exceeds your{" "}
-              <strong>₹{cart.budget}</strong> budget.
+              <strong>₹{cart.budget}</strong> budget. Press OK to approve and place the order.
             </p>
             <div className="mt-6 flex items-center justify-between gap-3">
               <button
                 type="button"
                 onClick={async () => {
-                  setBudgetApprovedTotal(null);
+                  setOverBudgetPopupOpen(false);
+                  setBudgetApprovedInSession(false);
                   await fetch("/api/cart/clear", { method: "POST" });
                   await refreshCart();
                 }}
@@ -660,8 +878,19 @@ export default function GeniePage() {
               <button
                 type="button"
                 onClick={() => {
-                  setBudgetApprovedTotal(cart.totalAmount);
-                  sendMessage({ text: "Yes, I approve going over budget." });
+                  setOverBudgetPopupOpen(false);
+                  setBudgetApprovedInSession(true);
+                  if (userEmail) {
+                    try {
+                      localStorage.setItem(`twg_genie_budget_ok_${userEmail}_${sessionId}`, "1");
+                    } catch {
+                      // ignore
+                    }
+                  }
+                  sendMessage(
+                    { text: "Yes, I approve going over budget." },
+                    { body: { sessionId, budgetApprovedByButton: true } }
+                  );
                 }}
                 className="btn-primary flex-1"
               >
@@ -672,18 +901,48 @@ export default function GeniePage() {
         </div>
       )}
 
-      {liveOrderStatus && (
-        <div className="bg-[#003c33] px-6 py-2 text-center text-xs text-white">
-          Live Order Update: <strong>{liveOrderStatus}</strong> ·{" "}
-          <Link href="/orders" className="underline">
-            View Orders
-          </Link>
+      {orderPlacedModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="order-placed-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
+        >
+          <div className="cart-item-enter w-full max-w-sm rounded-[22px] border border-[#e5e7eb] bg-white p-6 shadow-2xl">
+            <p className="font-mono-label text-[11px] uppercase text-[#003c33]">
+              ORDER PLACED · {orderPlacedModal.id}
+            </p>
+            <h3 id="order-placed-title" className="mt-1.5 font-display text-2xl text-[#17171c]">
+              Your order is confirmed!
+            </h3>
+            <p className="mt-2 text-sm text-[#616161]">
+              <strong>{orderPlacedModal.restaurantName}</strong> has received your order. Estimated
+              delivery in <strong>{orderPlacedModal.etaMinutes} min</strong>
+              {orderPlacedModal.totalAmount ? ` · Total ₹${orderPlacedModal.totalAmount}` : ""}.
+            </p>
+            <div className="mt-6 flex justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setOrderPlacedModal(null)}
+                className="btn-pill-outline text-xs"
+              >
+                Go Back
+              </button>
+              <Link
+                href="/orders"
+                onClick={() => setOrderPlacedModal(null)}
+                className="btn-primary text-xs"
+              >
+                View Order
+              </Link>
+            </div>
+          </div>
         </div>
       )}
 
-      <div className="mx-auto grid w-full max-w-6xl flex-1 gap-6 px-4 py-6 sm:px-6 lg:grid-cols-3">
+      <div className="mx-auto grid w-full max-w-6xl flex-1 gap-6 px-4 py-4 sm:px-6 lg:min-h-0 lg:grid-cols-3">
         {/* Chat Column */}
-        <section className="flex flex-col rounded-[22px] border border-[#e5e7eb] bg-white lg:col-span-2">
+        <section className="flex flex-col rounded-[22px] border border-[#e5e7eb] bg-white lg:col-span-2 lg:min-h-0 lg:overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#e5e7eb] px-5 py-4 sm:px-6">
             <div>
               <p className="font-mono-label text-xs uppercase text-[#75758a]">TWIGGY GENIE</p>
@@ -749,6 +1008,29 @@ export default function GeniePage() {
                 </div>
               )}
 
+              {cartToast && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="pointer-events-none fixed bottom-6 left-1/2 z-[80] -translate-x-1/2 rounded-full bg-[#17171c] px-4 py-2 text-xs font-medium text-white shadow-lg"
+                >
+                  {cartToast}
+                </div>
+              )}
+
+              {cartActionError && (
+                <div className="mb-3 flex items-center justify-between rounded-[10px] bg-[#b30000]/10 px-3 py-2 text-xs text-[#b30000]">
+                  <span>{cartActionError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setCartActionError(null)}
+                    className="ml-2 font-semibold underline"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+
               {selectedRest ? (
                 <div>
                   <div className="mb-3 flex items-center justify-between">
@@ -779,66 +1061,138 @@ export default function GeniePage() {
                           : d.vegType === "egg"
                             ? "Eggetarian"
                             : "Non-Veg";
+                      const cartQty =
+                        cart?.items.find((i) => i.dishId === d.id)?.quantity ?? 0;
+                      const isDishBusy = cartBusyDishId === d.id;
                       return (
-                        <button
+                        <div
                           key={d.id}
-                          type="button"
-                          disabled={isUnavailable}
-                          {...tiltHandlers}
-                          onClick={() => {
-                            setInput(`Add ${d.name} (${d.id}) to my cart`);
-                            setShowBrowse(false);
-                          }}
-                          style={
-                            showBrowse && !browseSwitching
-                              ? { animationDelay: `${Math.min(idx, 12) * 35}ms` }
-                              : undefined
-                          }
-                          className={`${showBrowse && !browseSwitching ? "browse-card-enter " : ""}tilt-card group relative aspect-[4/5] w-full overflow-hidden rounded-[14px] border border-white/25 text-left ${
-                            isUnavailable ? "cursor-not-allowed opacity-75" : "hover:border-white/60"
-                          }`}
+                          className={isUnavailable ? "rounded-[14px]" : "tilt-card rounded-[14px]"}
                         >
-                          <Image
-                            src={img.src}
-                            alt={img.alt}
-                            fill
-                            unoptimized
-                            loading="eager"
-                            sizes="(max-width: 640px) 90vw, 320px"
-                            className={`card-img-zoom object-cover ${
-                              isUnavailable ? "grayscale" : ""
+                          <div
+                            role="button"
+                            tabIndex={isUnavailable ? -1 : 0}
+                            aria-disabled={isUnavailable}
+                            onClick={() => {
+                              if (isUnavailable || isDishBusy) return;
+                              handleQuickCart(d.id, "add", 1);
+                            }}
+                            onKeyDown={(e) => {
+                              if (isUnavailable || isDishBusy) return;
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                handleQuickCart(d.id, "add", 1);
+                              }
+                            }}
+                            style={
+                              showBrowse && !browseSwitching
+                                ? { animationDelay: `${Math.min(idx, 12) * 35}ms` }
+                                : undefined
+                            }
+                            className={`${showBrowse && !browseSwitching ? "browse-card-enter " : ""}group relative aspect-[4/5] w-full overflow-hidden rounded-[14px] border border-white/25 text-left ${
+                              isUnavailable ? "cursor-not-allowed opacity-75" : "cursor-pointer hover:border-white/60"
                             }`}
-                          />
-                          {isUnavailable && (
-                            <span className="absolute left-2 top-2 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-white">
-                              Closed
-                            </span>
-                          )}
-                          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-black/85 via-black/40 to-transparent transition-opacity duration-500 group-hover:opacity-0" />
-                          <div className="pointer-events-none absolute inset-x-2.5 bottom-2.5 text-white transition-opacity duration-500 group-hover:opacity-0">
-                            <p className="truncate text-xs font-medium drop-shadow-sm">{d.name}</p>
-                            <p className="mt-0.5 text-[11px] text-white/85">
-                              ₹{d.price} · {d.etaMinutes}m
-                            </p>
-                          </div>
-                          <div className="glass-hover-panel pointer-events-none absolute inset-x-1.5 bottom-1.5 rounded-[10px] p-2.5 text-[10px] leading-tight text-white opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100">
-                            <p className="truncate text-xs font-semibold">{d.name}</p>
-                            <p className="mt-0.5 text-[11px] text-white/90">
-                              ₹{d.price} · {d.etaMinutes}m
-                            </p>
-                            <div className="mt-1 flex flex-wrap items-center gap-1 font-medium">
-                              <span>{dietLabel}</span>
-                              <span className="text-white/50">·</span>
-                              <span>{hasGluten ? "Contains Gluten" : "Gluten-Free"}</span>
+                          >
+                            <Image
+                              src={img.src}
+                              alt={img.alt}
+                              fill
+                              unoptimized
+                              loading="eager"
+                              sizes="(max-width: 640px) 90vw, 320px"
+                              className={`card-img-zoom object-cover ${
+                                isUnavailable ? "grayscale" : ""
+                              }`}
+                            />
+                            {isUnavailable && (
+                              <span className="absolute left-2 top-2 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-white">
+                                Closed
+                              </span>
+                            )}
+                            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-black/85 via-black/40 to-transparent transition-opacity duration-500 group-hover:opacity-0" />
+                            <div className="pointer-events-none absolute bottom-2.5 left-2.5 right-14 text-white transition-opacity duration-500 group-hover:opacity-0">
+                              <p className="truncate text-xs font-medium drop-shadow-sm">{d.name}</p>
+                              <p className="mt-0.5 text-[11px] text-white/85">
+                                ₹{d.price} · {d.etaMinutes}m
+                              </p>
                             </div>
-                            <p className="mt-0.5 text-white/80">
-                              {allergens.length > 0
-                                ? `Allergens: ${allergens.join(", ")}`
-                                : "No listed allergens"}
-                            </p>
-                            <p className="mt-0.5 text-white/75">Spice {d.spiceLevel}/5</p>
+                            <div className="glass-hover-panel pointer-events-none absolute inset-x-1.5 bottom-1.5 rounded-[10px] p-2.5 pr-14 text-[10px] leading-tight text-white opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100">
+                              <p className="truncate text-xs font-semibold">{d.name}</p>
+                              <p className="mt-0.5 text-[11px] text-white/90">
+                                ₹{d.price} · {d.etaMinutes}m
+                              </p>
+                              <div className="mt-1 flex flex-wrap items-center gap-1 font-medium">
+                                <span>{dietLabel}</span>
+                                <span className="text-white/50">·</span>
+                                <span>{hasGluten ? "Contains Gluten" : "Gluten-Free"}</span>
+                              </div>
+                              <p className="mt-0.5 text-white/80">
+                                {allergens.length > 0
+                                  ? `Allergens: ${allergens.join(", ")}`
+                                  : "No listed allergens"}
+                              </p>
+                              <p className="mt-0.5 text-white/75">Spice {d.spiceLevel}/5</p>
+                            </div>
+
+                            {/* Quick Add-to-Cart Orb Control (hidden on greyed-out unavailable dishes) */}
+                            {!isUnavailable && (
+                              <div
+                                className="absolute bottom-2.5 right-2.5 z-30 flex items-center gap-1.5"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {cartQty === 0 ? (
+                                  <button
+                                    type="button"
+                                    aria-label="Add dish"
+                                    disabled={isDishBusy}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleQuickCart(d.id, "add", 1);
+                                    }}
+                                    className="orb-btn"
+                                  >
+                                    +
+                                  </button>
+                                ) : (
+                                  <div className="flex items-center gap-1 rounded-full bg-black/55 px-1.5 py-1 backdrop-blur-md">
+                                    <button
+                                      type="button"
+                                      aria-label="Remove one"
+                                      disabled={isDishBusy}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        if (cartQty <= 1) {
+                                          handleQuickCart(d.id, "remove", 0);
+                                        } else {
+                                          handleQuickCart(d.id, "set_quantity", cartQty - 1);
+                                        }
+                                      }}
+                                      className="orb-btn !h-7 !w-7 !text-base"
+                                    >
+                                      −
+                                    </button>
+                                    <span className="min-w-[18px] text-center text-xs font-semibold text-white">
+                                      {cartQty}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      aria-label="Add dish"
+                                      disabled={isDishBusy}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleQuickCart(d.id, "add", 1);
+                                      }}
+                                      className="orb-btn !h-7 !w-7 !text-base"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           </div>
-                        </button>
+                          {!isUnavailable && <span className="card-shine" aria-hidden="true" />}
+                        </div>
                       );
                     })}
                   </div>
@@ -871,19 +1225,27 @@ export default function GeniePage() {
                             : d.vegType === "egg"
                               ? "Eggetarian"
                               : "Non-Veg";
+                        const cartQty =
+                          cart?.items.find((i) => i.dishId === d.id)?.quantity ?? 0;
+                        const isDishBusy = cartBusyDishId === d.id;
                         return (
-                          <button
+                          <div
                             key={`${d.restaurantId}-${d.id}`}
-                            type="button"
-                            disabled={isUnavailable}
-                            {...tiltHandlers}
+                            role="button"
+                            tabIndex={isUnavailable ? -1 : 0}
+                            aria-disabled={isUnavailable}
                             onClick={() => {
-                              setInput(`Add ${d.name} (${d.id}) from ${d.restaurantName} to my cart`);
-                              setShowBrowse(false);
+                              if (isUnavailable || isDishBusy) return;
+                              handleQuickCart(d.id, "add", 1);
                             }}
-                            className={`tilt-card group relative aspect-[4/5] w-full overflow-hidden rounded-[14px] border border-white/25 text-left ${
-                              isUnavailable ? "cursor-not-allowed opacity-75" : "hover:border-white/60"
-                            }`}
+                            onKeyDown={(e) => {
+                              if (isUnavailable || isDishBusy) return;
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                handleQuickCart(d.id, "add", 1);
+                              }
+                            }}
+                            className={`${isUnavailable ? "cursor-not-allowed opacity-75" : "tilt-card cursor-pointer hover:border-white/60"} group relative aspect-[4/5] w-full overflow-hidden rounded-[14px] border border-white/25 text-left`}
                           >
                             <Image
                               src={img.src}
@@ -902,14 +1264,14 @@ export default function GeniePage() {
                               </span>
                             )}
                             <div className="pointer-events-none absolute inset-x-0 bottom-0 h-32 bg-gradient-to-t from-black/85 via-black/45 to-transparent transition-opacity duration-500 group-hover:opacity-0" />
-                            <div className="pointer-events-none absolute inset-x-2.5 bottom-2.5 text-white transition-opacity duration-500 group-hover:opacity-0">
+                            <div className="pointer-events-none absolute bottom-2.5 left-2.5 right-14 text-white transition-opacity duration-500 group-hover:opacity-0">
                               <p className="truncate text-xs font-medium drop-shadow-sm">{d.name}</p>
                               <p className="truncate text-[10px] text-white/80">{d.restaurantName}</p>
                               <p className="mt-0.5 text-[11px] text-white/85">
                                 ₹{d.price} · {d.etaMinutes}m
                               </p>
                             </div>
-                            <div className="glass-hover-panel pointer-events-none absolute inset-x-1.5 bottom-1.5 rounded-[10px] p-2.5 text-[10px] leading-tight text-white opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100">
+                            <div className="glass-hover-panel pointer-events-none absolute inset-x-1.5 bottom-1.5 rounded-[10px] p-2.5 pr-14 text-[10px] leading-tight text-white opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100">
                               <p className="truncate text-xs font-semibold">{d.name}</p>
                               <p className="truncate text-[10px] text-white/85">{d.restaurantName}</p>
                               <p className="mt-0.5 text-[11px] text-white/90">
@@ -927,7 +1289,65 @@ export default function GeniePage() {
                               </p>
                               <p className="mt-0.5 text-white/75">Spice {d.spiceLevel}/5</p>
                             </div>
-                          </button>
+
+                            {/* Quick Add-to-Cart Orb Control (hidden on greyed-out unavailable dishes) */}
+                            {!isUnavailable && (
+                              <div
+                                className="absolute bottom-2.5 right-2.5 z-30 flex items-center gap-1.5"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {cartQty === 0 ? (
+                                  <button
+                                    type="button"
+                                    aria-label="Add dish"
+                                    disabled={isDishBusy}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleQuickCart(d.id, "add", 1);
+                                    }}
+                                    className="orb-btn"
+                                  >
+                                    +
+                                  </button>
+                                ) : (
+                                  <div className="flex items-center gap-1 rounded-full bg-black/55 px-1.5 py-1 backdrop-blur-md">
+                                    <button
+                                      type="button"
+                                      aria-label="Remove one"
+                                      disabled={isDishBusy}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        if (cartQty <= 1) {
+                                          handleQuickCart(d.id, "remove", 0);
+                                        } else {
+                                          handleQuickCart(d.id, "set_quantity", cartQty - 1);
+                                        }
+                                      }}
+                                      className="orb-btn !h-7 !w-7 !text-base"
+                                    >
+                                      −
+                                    </button>
+                                    <span className="min-w-[18px] text-center text-xs font-semibold text-white">
+                                      {cartQty}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      aria-label="Add dish"
+                                      disabled={isDishBusy}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleQuickCart(d.id, "add", 1);
+                                      }}
+                                      className="orb-btn !h-7 !w-7 !text-base"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                            {!isUnavailable && <span className="card-shine" aria-hidden="true" />}
+                          </div>
                         );
                       })}
                     </div>
@@ -939,45 +1359,49 @@ export default function GeniePage() {
                     const img = getRestaurantImage(r.id, r.name, r.cuisine);
                     const isClosed = r.isOpenNow === false;
                     return (
-                      <button
+                      <div
                         key={r.id}
-                        type="button"
-                        {...tiltHandlers}
-                        onClick={() => openRestaurantMenu(r)}
-                        style={showBrowse ? { animationDelay: `${Math.min(idx, 12) * 35}ms` } : undefined}
-                        className={`${showBrowse ? "browse-card-enter " : ""}tilt-card group relative aspect-[4/5] w-full overflow-hidden rounded-[14px] border border-white/25 text-left hover:border-white/60`}
+                        className={isClosed ? "rounded-[14px]" : "tilt-card rounded-[14px]"}
                       >
-                        <Image
-                          src={img.src}
-                          alt={`${r.name} (${r.cuisine})`}
-                          fill
-                          unoptimized
-                          loading="eager"
-                          sizes="(max-width: 640px) 90vw, 260px"
-                          className={`card-img-zoom object-cover ${
-                            isClosed ? "grayscale opacity-75" : ""
-                          }`}
-                        />
-                        {isClosed && (
-                          <span className="absolute left-2 top-2 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-white">
-                            Closed
-                          </span>
-                        )}
-                        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-black/85 via-black/40 to-transparent transition-opacity duration-500 group-hover:opacity-0" />
-                        <div className="pointer-events-none absolute inset-x-2.5 bottom-2.5 text-white transition-opacity duration-500 group-hover:opacity-0">
-                          <p className="truncate text-xs font-medium drop-shadow-sm">{r.name}</p>
-                          <p className="mt-0.5 text-[11px] text-white/85">
-                            {r.cuisine} · ★{r.rating} · {r.etaMinutes}m
-                          </p>
-                        </div>
-                        <div className="glass-hover-panel pointer-events-none absolute inset-x-1.5 bottom-1.5 rounded-[10px] p-2.5 text-[10px] leading-tight text-white opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100">
-                          <p className="truncate text-xs font-semibold">{r.name}</p>
-                          <p className="mt-0.5 text-white/90">{r.cuisine}</p>
-                          <p className="mt-0.5 text-white/80">
-                            ★{r.rating} · {r.etaMinutes}m · {isClosed ? "Closed" : "Open now"}
-                          </p>
-                        </div>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => openRestaurantMenu(r)}
+                          style={showBrowse ? { animationDelay: `${Math.min(idx, 12) * 35}ms` } : undefined}
+                          className={`${showBrowse ? "browse-card-enter " : ""}group relative aspect-[4/5] w-full overflow-hidden rounded-[14px] border border-white/25 text-left hover:border-white/60`}
+                        >
+                          <Image
+                            src={img.src}
+                            alt={`${r.name} (${r.cuisine})`}
+                            fill
+                            unoptimized
+                            loading="eager"
+                            sizes="(max-width: 640px) 90vw, 260px"
+                            className={`card-img-zoom object-cover ${
+                              isClosed ? "grayscale opacity-75" : ""
+                            }`}
+                          />
+                          {isClosed && (
+                            <span className="absolute left-2 top-2 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-white">
+                              Closed
+                            </span>
+                          )}
+                          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-black/85 via-black/40 to-transparent transition-opacity duration-500 group-hover:opacity-0" />
+                          <div className="pointer-events-none absolute inset-x-2.5 bottom-2.5 text-white transition-opacity duration-500 group-hover:opacity-0">
+                            <p className="truncate text-xs font-medium drop-shadow-sm">{r.name}</p>
+                            <p className="mt-0.5 text-[11px] text-white/85">
+                              {r.cuisine} · ★{r.rating} · {r.etaMinutes}m
+                            </p>
+                          </div>
+                          <div className="glass-hover-panel pointer-events-none absolute inset-x-1.5 bottom-1.5 rounded-[10px] p-2.5 text-[10px] leading-tight text-white opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100">
+                            <p className="truncate text-xs font-semibold">{r.name}</p>
+                            <p className="mt-0.5 text-white/90">{r.cuisine}</p>
+                            <p className="mt-0.5 text-white/80">
+                              ★{r.rating} · {r.etaMinutes}m · {isClosed ? "Closed" : "Open now"}
+                            </p>
+                          </div>
+                        </button>
+                        {!isClosed && <span className="card-shine" aria-hidden="true" />}
+                      </div>
                     );
                   })}
                 </div>
@@ -986,7 +1410,7 @@ export default function GeniePage() {
             </div>
           </div>
 
-          <div className="flex-1 space-y-4 overflow-y-auto p-5 sm:p-6" style={{ maxHeight: "60vh" }}>
+          <div className="flex-1 space-y-4 overflow-y-auto p-5 sm:p-6 lg:min-h-0">
             {messages.length === 0 && (
               <div className="rounded-[16px] bg-[#eeece7] p-6 text-sm text-[#212121]">
                 <p className="font-medium text-[#17171c]">Try asking Twiggy Genie:</p>
@@ -1009,18 +1433,76 @@ export default function GeniePage() {
               </div>
             )}
 
-            {messages.map((m) => {
+            {messages.map((m, msgIdx) => {
               const textParts = m.parts.filter(
                 (part): part is { type: "text"; text: string } => part.type === "text"
               );
+              const isLastMsg = msgIdx === messages.length - 1;
               const isWorkingOnTools =
                 m.role === "assistant" &&
                 textParts.length === 0 &&
-                m.parts.some((p) => isToolUIPart(p));
+                (m.parts.some((p) => isToolUIPart(p)) ||
+                  (isLastMsg && (status === "streaming" || status === "submitted")));
 
               if (m.role === "assistant" && textParts.length === 0 && !isWorkingOnTools) {
                 return null;
               }
+
+              const prevUserMsg =
+                msgIdx > 0 && messages[msgIdx - 1]?.role === "user"
+                  ? messages[msgIdx - 1]
+                  : null;
+              const prevUserText = prevUserMsg
+                ? prevUserMsg.parts
+                    .filter((p): p is { type: "text"; text: string } => p.type === "text")
+                    .map((p) => p.text)
+                    .join(" ")
+                : "";
+              const prevAssistantMsg =
+                msgIdx > 1 && messages[msgIdx - 2]?.role === "assistant"
+                  ? messages[msgIdx - 2]
+                  : null;
+              const prevHadPreview = Boolean(
+                prevAssistantMsg?.parts.some(
+                  (p) =>
+                    isToolUIPart(p) &&
+                    ((p as { toolName?: string }).toolName === "preview_order" ||
+                      p.type === "tool-preview_order")
+                )
+              );
+              const isPlacingOrder =
+                m.parts.some(
+                  (p) =>
+                    isToolUIPart(p) &&
+                    ((p as { toolName?: string }).toolName === "place_order" ||
+                      p.type === "tool-place_order")
+                ) ||
+                (Boolean(cart && cart.items.length > 0) &&
+                  prevHadPreview &&
+                  /\b(yes|yeah|yep|haan|han|ok|okay|theek|thik|confirm|place\s*order|kar\s*do|kardo|kar\s*de|karde)\b/i.test(
+                    prevUserText
+                  ));
+              const activeToolPart = [...m.parts]
+                .reverse()
+                .find((p) => isToolUIPart(p)) as
+                | { type: string; toolName?: string }
+                | undefined;
+              const activeToolName =
+                activeToolPart?.toolName ||
+                (activeToolPart?.type?.startsWith("tool-")
+                  ? activeToolPart.type.slice(5)
+                  : undefined);
+              const toolStatusMap: Record<string, string> = {
+                search_restaurants: "Searching restaurants...",
+                get_menu: "Checking menu...",
+                add_to_cart: "Updating cart...",
+                view_cart: "Checking cart...",
+                preview_order: "Preparing preview...",
+                place_order: "Ordering...",
+              };
+              const thinkingLabel = isPlacingOrder
+                ? "Ordering..."
+                : (activeToolName && toolStatusMap[activeToolName]) || "Preparing to larp...";
 
               return (
                 <div
@@ -1037,7 +1519,7 @@ export default function GeniePage() {
                     }`}
                   >
                     {isWorkingOnTools ? (
-                      <span className="text-xs font-medium">Finding options...</span>
+                      <span className="text-xs font-medium">{thinkingLabel}</span>
                     ) : m.role === "assistant" ? (
                       textParts.map((part, idx) => (
                         <FormattedMessage key={idx} text={part.text} />
@@ -1056,13 +1538,41 @@ export default function GeniePage() {
 
             {(status === "submitted" ||
               (status === "streaming" &&
-                messages[messages.length - 1]?.role === "user")) && (
-              <div className="flex items-start">
-                <div className="finding-glow max-w-[85%] rounded-[16px] border border-[#003c33]/25 bg-[#edfce9]/50 px-4 py-3 text-xs font-medium text-[#003c33]">
-                  Finding options...
+                messages[messages.length - 1]?.role === "user")) && (() => {
+              const lastUser = messages[messages.length - 1];
+              const lastUserText =
+                lastUser?.role === "user"
+                  ? lastUser.parts
+                      .filter((p): p is { type: "text"; text: string } => p.type === "text")
+                      .map((p) => p.text)
+                      .join(" ")
+                  : "";
+              const prevAsst =
+                messages.length >= 2 && messages[messages.length - 2]?.role === "assistant"
+                  ? messages[messages.length - 2]
+                  : null;
+              const prevHadOrderPreview = Boolean(
+                prevAsst?.parts.some(
+                  (p) =>
+                    isToolUIPart(p) &&
+                    ((p as { toolName?: string }).toolName === "preview_order" ||
+                      p.type === "tool-preview_order")
+                )
+              );
+              const isOrderingNow =
+                Boolean(cart && cart.items.length > 0) &&
+                prevHadOrderPreview &&
+                /\b(yes|yeah|yep|haan|han|ok|okay|theek|thik|confirm|place\s*order|kar\s*do|kardo|kar\s*de|karde)\b/i.test(
+                  lastUserText
+                );
+              return (
+                <div className="flex items-start">
+                  <div className="finding-glow max-w-[85%] rounded-[16px] border border-[#003c33]/25 bg-[#edfce9]/50 px-4 py-3 text-xs font-medium text-[#003c33]">
+                    {isOrderingNow ? "Ordering..." : "Preparing to larp..."}
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
             {(error || micError) && (
               <div className="rounded-[8px] bg-[#b30000]/10 px-4 py-2 text-xs text-[#b30000]">
                 {error?.message || micError}
@@ -1092,28 +1602,30 @@ export default function GeniePage() {
             >
               {micOn ? <Mic className="h-4 w-4" /> : <MicOff className="h-4 w-4" />}
             </button>
-            <textarea
-              ref={textareaRef}
-              rows={1}
-              value={input}
-              onChange={(e) => {
-                committedTextRef.current = e.target.value;
-                interimTextRef.current = "";
-                setInput(e.target.value);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  handleSend();
+            <div className="flex flex-1 items-center rounded-[20px] border border-[#d9d9dd] px-3.5 py-1.5 focus-within:border-[#9b60aa]">
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                value={input}
+                onChange={(e) => {
+                  committedTextRef.current = e.target.value;
+                  interimTextRef.current = "";
+                  setInput(e.target.value);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    handleSend();
+                  }
+                }}
+                placeholder={
+                  micOn
+                    ? "Listening live (English / Hindi / Hinglish)..."
+                    : "Ask Genie to find food, swap dishes, or confirm your order..."
                 }
-              }}
-              placeholder={
-                micOn
-                  ? "Listening live (English / Hindi / Hinglish)..."
-                  : "Ask Genie to find food, swap dishes, or confirm your order..."
-              }
-              className="max-h-42 min-h-[42px] flex-1 resize-none overflow-y-auto rounded-[20px] border border-[#d9d9dd] px-4 py-2.5 text-sm leading-relaxed focus:border-[#9b60aa] focus:outline-none"
-            />
+                className="max-h-42 min-h-[28px] w-full resize-none overflow-y-auto border-0 bg-transparent px-0.5 py-1 text-sm leading-relaxed focus:outline-none"
+              />
+            </div>
             <button
               type="submit"
               disabled={status === "streaming" || status === "submitted" || !input.trim()}
@@ -1125,94 +1637,128 @@ export default function GeniePage() {
           </form>
         </section>
 
-        {/* Live Cart Panel */}
-        <aside className="rounded-[22px] bg-[#eeece7] p-6 transition-[background-color,box-shadow] duration-300">
-          <p className="font-mono-label text-xs uppercase text-[#75758a]">LIVE CART</p>
+        {/* Live Cart / Live Order Status Panel */}
+        <aside className="flex flex-col rounded-[22px] bg-[#eeece7] p-6 transition-[background-color,box-shadow] duration-300 lg:min-h-0 lg:overflow-y-auto">
+          <p className="font-mono-label text-xs uppercase text-[#75758a]">
+            {activeOrder && (!cart || cart.items.length === 0) ? "LIVE ORDER STATUS" : "LIVE CART"}
+          </p>
           <h2 className="mt-1 text-xl text-[#17171c]">
-            {cart?.restaurant ? cart.restaurant.name : "Your Cart"}
+            {cart?.restaurant
+              ? cart.restaurant.name
+              : activeOrder
+                ? activeOrder.restaurantName
+                : "Your Cart"}
           </h2>
 
-          {orderDispatched ? (
-            <div className="mt-5 overflow-hidden rounded-[16px] bg-[#003c33] p-5 text-white shadow-inner">
-              <p className="font-mono-label text-[11px] uppercase text-[#edfce9]">
-                ORDER DISPATCHED · {orderDispatched.orderId}
-              </p>
-              <p className="mt-1 text-sm font-medium">
-                {orderDispatched.restaurantName} is packing your order!
-              </p>
+          {activeOrder && (!cart || cart.items.length === 0) ? (
+            (() => {
+              const stages = ["PLACED", "CONFIRMED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"];
+              const stageLabels: Record<string, string> = {
+                PLACED: "Order placed — waiting for kitchen",
+                CONFIRMED: "Confirmed by kitchen",
+                PREPARING: "Chef is preparing your food",
+                OUT_FOR_DELIVERY: "Rider is on the way to you",
+                DELIVERED: "Delivered",
+              };
+              const stageIdx = Math.max(0, stages.indexOf(activeOrder.status));
+              const progressPct = Math.min(100, Math.round(((stageIdx + 1) / stages.length) * 100));
+              return (
+                <div className="mt-5 overflow-hidden rounded-[16px] bg-[#003c33] p-5 text-white shadow-inner">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="font-mono-label text-[11px] uppercase text-[#edfce9]">
+                      {activeOrder.id} · {activeOrder.status.replaceAll("_", " ")}
+                    </p>
+                    <span className="rounded-full bg-white/15 px-2.5 py-0.5 text-[11px] font-medium text-[#edfce9]">
+                      ETA {activeOrder.etaMinutes}m
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-sm font-medium">
+                    {stageLabels[activeOrder.status] ?? `${activeOrder.restaurantName} is preparing your order`}
+                  </p>
 
-              <div className="relative mt-5 h-28 overflow-hidden rounded-[12px] bg-white/10 px-3 pt-3">
-                <div className="scooter-ride-away flex items-end">
-                  <svg
-                    viewBox="0 0 180 100"
-                    className="h-20 w-36 shrink-0"
-                    aria-label="Delivery rider on scooter speeding away"
-                  >
-                    {/* Speed lines */}
-                    <line x1="2" y1="42" x2="26" y2="42" stroke="#edfce9" strokeWidth="2.5" strokeLinecap="round" opacity="0.7" />
-                    <line x1="8" y1="54" x2="34" y2="54" stroke="#ffad9b" strokeWidth="2.5" strokeLinecap="round" opacity="0.8" />
-                    <line x1="0" y1="66" x2="22" y2="66" stroke="#edfce9" strokeWidth="2" strokeLinecap="round" opacity="0.6" />
-
-                    {/* Delivery Box */}
-                    <rect x="34" y="34" width="28" height="24" rx="4" fill="#ff7759" stroke="#ffffff" strokeWidth="1.5" />
-                    <text x="48" y="49" textAnchor="middle" fill="#ffffff" fontSize="8" fontWeight="bold">
-                      TG
-                    </text>
-
-                    {/* Scooter Body */}
-                    <path
-                      d="M42 62 L68 62 L82 74 L126 74 L132 54 L116 36 L108 38 L118 54 L94 64 L76 64 L62 58 Z"
-                      fill="#ffffff"
+                  {/* Stage progress bar */}
+                  <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-white/15">
+                    <div
+                      className="h-full rounded-full bg-[#edfce9] transition-[width] duration-500 ease-out"
+                      style={{ width: `${progressPct}%` }}
                     />
+                  </div>
 
-                    {/* Rider */}
-                    <circle cx="94" cy="22" r="9" fill="#edfce9" />
-                    <path d="M85 20 Q94 10 104 20 Z" fill="#17171c" />
-                    <path
-                      d="M84 34 Q94 30 102 42 L114 44"
-                      stroke="#edfce9"
-                      strokeWidth="7"
-                      strokeLinecap="round"
-                      fill="none"
+                  <div className="mt-4 flex items-center justify-center overflow-hidden rounded-[12px] bg-white p-2">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src="/delivery_rider_smooth.gif"
+                      alt="Your order is on the way"
+                      style={{ width: "100%", maxWidth: "342px" }}
                     />
-                    <path
-                      d="M84 38 L78 58 L94 64"
-                      stroke="#1863dc"
-                      strokeWidth="7"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      fill="none"
-                    />
+                  </div>
 
-                    {/* Wheels */}
-                    <g className="wheel-spin">
-                      <circle cx="56" cy="78" r="12" fill="#17171c" stroke="#ffffff" strokeWidth="2.5" />
-                      <line x1="56" y1="68" x2="56" y2="88" stroke="#93939f" strokeWidth="1.5" />
-                      <line x1="46" y1="78" x2="66" y2="78" stroke="#93939f" strokeWidth="1.5" />
-                    </g>
-                    <g className="wheel-spin">
-                      <circle cx="132" cy="78" r="12" fill="#17171c" stroke="#ffffff" strokeWidth="2.5" />
-                      <line x1="132" y1="68" x2="132" y2="88" stroke="#93939f" strokeWidth="1.5" />
-                      <line x1="122" y1="78" x2="142" y2="78" stroke="#93939f" strokeWidth="1.5" />
-                    </g>
-                  </svg>
+                  {/* Vertical Delivery Status Timeline */}
+                  <ol className="mt-4 space-y-2.5 border-t border-white/15 pt-4">
+                    {[
+                      { key: "PLACED", label: "Order Placed" },
+                      { key: "CONFIRMED", label: "Confirmed by Kitchen" },
+                      { key: "PREPARING", label: "Preparing Your Food" },
+                      { key: "OUT_FOR_DELIVERY", label: "Out for Delivery" },
+                      { key: "DELIVERED", label: "Delivered" },
+                    ].map((step, i, arr) => {
+                      const done = i < stageIdx;
+                      const current = i === stageIdx;
+                      return (
+                        <li key={step.key} className="relative flex items-start gap-3">
+                          {i < arr.length - 1 && (
+                            <span
+                              aria-hidden="true"
+                              className={`absolute left-[7px] top-4 h-4 w-[2px] ${
+                                done ? "bg-[#edfce9]" : "bg-white/20"
+                              }`}
+                            />
+                          )}
+                          <span
+                            className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border text-[9px] font-bold ${
+                              done
+                                ? "border-[#edfce9] bg-[#edfce9] text-[#003c33]"
+                                : current
+                                  ? "border-[#ffad9b] bg-[#ff7759] text-white shadow-[0_0_10px_rgba(255,119,89,0.75)]"
+                                  : "border-white/30 bg-transparent text-transparent"
+                            }`}
+                          >
+                            {done ? "✓" : "•"}
+                          </span>
+                          <div className="flex flex-1 items-center justify-between text-xs">
+                            <span
+                              className={
+                                current
+                                  ? "font-semibold text-white"
+                                  : done
+                                    ? "text-[#edfce9]"
+                                    : "text-white/45"
+                              }
+                            >
+                              {step.label}
+                            </span>
+                            {current && (
+                              <span className="font-mono-label text-[10px] uppercase text-[#ffad9b]">
+                                Live
+                              </span>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ol>
+
+                  <div className="mt-4 flex items-center justify-between text-xs">
+                    <span className="text-[#edfce9]">
+                      {activeOrder.totalAmount ? `Total ₹${activeOrder.totalAmount}` : "Live updates active"}
+                    </span>
+                    <Link href="/orders" className="font-medium text-white underline">
+                      Track Live →
+                    </Link>
+                  </div>
                 </div>
-                <div className="road-dash absolute inset-x-0 bottom-2 flex gap-4 px-2 opacity-60">
-                  <span className="h-1 w-8 rounded-full bg-white" />
-                  <span className="h-1 w-8 rounded-full bg-white" />
-                  <span className="h-1 w-8 rounded-full bg-white" />
-                  <span className="h-1 w-8 rounded-full bg-white" />
-                  <span className="h-1 w-8 rounded-full bg-white" />
-                </div>
-              </div>
-
-              <div className="mt-4 flex items-center justify-between text-xs">
-                <span className="text-[#edfce9]">Rider zooming to your doorstep</span>
-                <Link href="/orders" className="font-medium text-white underline">
-                  Track Live →
-                </Link>
-              </div>
-            </div>
+              );
+            })()
           ) : !cart || cart.items.length === 0 ? (
             <div className="mt-5 flex flex-col items-center rounded-[16px] bg-white/80 p-5 text-center">
               <div className="relative aspect-square w-36 overflow-hidden rounded-[12px]">
@@ -1230,17 +1776,57 @@ export default function GeniePage() {
               </p>
             </div>
           ) : (
-            <div className="mt-4 space-y-4">
-              <ul className="space-y-2 border-b border-[#d9d9dd] pb-4 text-sm">
-                {cart.items.map((item) => (
-                  <li key={item.dishId} className="cart-item-enter flex justify-between">
-                    <span>
-                      {item.quantity}× {item.name}
-                    </span>
-                    <span className="font-medium">₹{item.lineTotal}</span>
-                  </li>
-                ))}
-              </ul>
+            <div className="mt-4 flex min-h-0 flex-1 flex-col justify-between gap-4">
+              <div className="max-h-[380px] space-y-3 overflow-y-auto border-b border-[#d9d9dd] pb-4 pr-1">
+                {cart.items.map((item) => {
+                  const restCuisine =
+                    restaurants.find((r) => r.id === cart.restaurant?.id)?.cuisine ??
+                    "North Indian";
+                  const dishImg = getDishImage(item.name, restCuisine);
+                  return (
+                    <article key={item.dishId} className="cart-item-enter h-40">
+                      <div className="tilt-card relative h-full w-full overflow-hidden rounded-[18px] border border-white/45 bg-white/15 shadow-[0_8px_24px_rgba(0,0,0,0.14),inset_0_1px_0_rgba(255,255,255,0.5)] backdrop-blur-md">
+                        {/* Full-bleed dish photo */}
+                        <Image
+                          src={dishImg.src}
+                          alt={dishImg.alt}
+                          fill
+                          unoptimized
+                          loading="eager"
+                          sizes="320px"
+                          className="object-cover"
+                        />
+
+                        {/* Subtle top scrim + diagonal glass sheen */}
+                        <div
+                          aria-hidden="true"
+                          className="pointer-events-none absolute inset-0"
+                          style={{
+                            background:
+                              "linear-gradient(180deg, rgba(17,17,22,0.45) 0%, rgba(17,17,22,0.08) 48%, transparent 100%), linear-gradient(135deg, rgba(255,255,255,0.24) 0%, transparent 45%, rgba(255,255,255,0.08) 100%)",
+                          }}
+                        />
+
+                        {/* Frosted glass top-left header with dish name, order count & price */}
+                        <div className="relative z-10 m-2.5 flex items-start justify-between gap-2 rounded-[12px] border border-white/35 bg-black/25 px-3 py-2 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.35)] backdrop-blur-md">
+                          <div className="min-w-0">
+                            <p className="truncate text-xs font-semibold drop-shadow-xs">
+                              {item.name}
+                            </p>
+                            <p className="font-mono-label mt-0.5 text-[10px] uppercase text-white/85">
+                              {item.quantity} {item.quantity === 1 ? "order" : "orders"}
+                            </p>
+                          </div>
+                          <span className="shrink-0 rounded-full border border-white/35 bg-white/20 px-2.5 py-0.5 text-xs font-semibold text-white backdrop-blur-sm">
+                            ₹{item.lineTotal}
+                          </span>
+                        </div>
+                        <span className="card-shine" aria-hidden="true" />
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
               <div className="flex justify-between text-base font-medium text-[#17171c]">
                 <span>Total</span>
                 <span>₹{cart.totalAmount}</span>

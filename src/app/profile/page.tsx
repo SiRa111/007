@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { Navbar } from "@/components/Navbar";
 
 interface UserProfile {
   id: string;
@@ -87,7 +86,6 @@ export default function ProfilePage() {
 
   return (
     <div className="min-h-screen bg-white">
-      <Navbar userEmail={user?.email} />
       <main className="mx-auto max-w-3xl px-6 py-12">
         <p className="font-mono-label text-xs uppercase text-[#75758a]">PREFERENCES & SAFETY</p>
         <h1 className="mt-2 font-display text-4xl text-[#17171c]">Your Profile</h1>

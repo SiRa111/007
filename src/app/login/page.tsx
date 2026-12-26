@@ -3,7 +3,6 @@
 import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Navbar } from "@/components/Navbar";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -43,7 +42,6 @@ export default function LoginPage() {
 
   return (
     <div className="min-h-screen bg-[#eeece7]/40">
-      <Navbar />
       <main className="mx-auto max-w-md px-6 py-16">
         <div className="rounded-[22px] border border-[#e5e7eb] bg-white p-8">
           <p className="font-mono-label text-xs uppercase text-[#75758a]">ACCOUNT ACCESS</p>

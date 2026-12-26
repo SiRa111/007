@@ -15,6 +15,7 @@ export async function POST(req: Request) {
     const body = (await req.json()) as {
       messages: UIMessage[];
       sessionId?: string;
+      budgetApprovedByButton?: boolean;
     };
     const sessionId = body.sessionId || `sess_${auth.user.id}`;
     const baseUrl = new URL(req.url).origin;
@@ -26,6 +27,7 @@ export async function POST(req: Request) {
       baseUrl,
       sessionId,
       messages: modelMessages,
+      budgetApprovedByButton: Boolean(body.budgetApprovedByButton),
     });
 
     return result.toUIMessageStreamResponse({
@@ -33,6 +35,9 @@ export async function POST(req: Request) {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes("429") || msg.toLowerCase().includes("quota")) {
           return "Gemini rate limit or daily quota reached. Please wait a few seconds and try again.";
+        }
+        if (msg.toLowerCase().includes("timeout") || msg.toLowerCase().includes("abort")) {
+          return "Genie timed out after 20s. Please check your Live Cart or Orders before retrying.";
         }
         return msg || "Chat error occurred.";
       },

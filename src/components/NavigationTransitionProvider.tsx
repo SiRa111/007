@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { usePathname, useRouter } from "next/navigation";
+import { Navbar } from "@/components/Navbar";
 
 export function NavigationTransitionProvider({
   children,
@@ -85,6 +86,30 @@ export function NavigationTransitionProvider({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pathname]);
 
+  // Global 3D tilt listener for all .tilt-card elements (including dynamic & post-navigation cards)
+  useEffect(() => {
+    const move = (e: PointerEvent) => {
+      const card = (e.target as Element | null)?.closest?.(".tilt-card") as HTMLElement | null;
+      document.querySelectorAll<HTMLElement>(".tilt-card").forEach((c) => {
+        if (c !== card) {
+          c.style.setProperty("--ratio-x", "0");
+          c.style.setProperty("--ratio-y", "0");
+        }
+      });
+      if (!card) return;
+      const r = card.getBoundingClientRect();
+      card.style.setProperty("--ratio-x", String(((e.clientX - r.x) / r.width) * 2 - 1));
+      card.style.setProperty("--ratio-y", String(((e.clientY - r.y) / r.height) * 2 - 1));
+    };
+
+    document.addEventListener("pointermove", move);
+    document.addEventListener("pointerdown", move);
+    return () => {
+      document.removeEventListener("pointermove", move);
+      document.removeEventListener("pointerdown", move);
+    };
+  }, []);
+
   // View Transitions + Link Hover Preload + Popstate (Back/Forward)
   useEffect(() => {
     const reducedMotion = () =>
@@ -92,6 +117,10 @@ export function NavigationTransitionProvider({
 
     const canUseViewTransition = () =>
       typeof document.startViewTransition === "function" && !reducedMotion();
+
+    if (typeof document.startViewTransition === "function") {
+      document.documentElement.dataset.vtSupported = "true";
+    }
 
     const beginViewTransition = (triggerNav?: () => void) => {
       if (!canUseViewTransition()) {
@@ -275,6 +304,7 @@ export function NavigationTransitionProvider({
           style={{ width: `${progress}%` }}
         />
       </div>
+      <Navbar />
       {children}
     </>
   );

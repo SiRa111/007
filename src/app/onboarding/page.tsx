@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Navbar } from "@/components/Navbar";
 
 const CITIES = ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"] as const;
 
@@ -140,7 +139,6 @@ export default function OnboardingPage() {
   if (loading) {
     return (
       <div className="min-h-screen bg-white">
-        <Navbar userEmail={userEmail} />
         <main className="mx-auto max-w-xl px-6 py-20 text-sm text-[#616161]">Loading...</main>
       </div>
     );
@@ -148,7 +146,6 @@ export default function OnboardingPage() {
 
   return (
     <div className="min-h-screen bg-[#eeece7]/40">
-      <Navbar userEmail={userEmail} />
       <main className="mx-auto max-w-xl px-6 py-12">
         <div className="rounded-[22px] border border-[#e5e7eb] bg-white p-8">
           <div className="flex items-center justify-between">
