@@ -1,5 +1,5 @@
 import "dotenv/config";
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import crypto from "crypto";
 import { db } from "@/db";
 import { users, confirmationTokens, restaurants, dishes } from "@/db/schema";
@@ -76,6 +76,16 @@ describe("Commerce domain integration tests (real Neon DB)", () => {
     })!.id;
   });
 
+  beforeEach(() => {
+    // Fixed 14:00 IST so daytime restaurants (e.g. 10:00-23:00) are open regardless of wall-clock time.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-27T14:00:00+05:30"));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("blocks allergen and diet violations at addToCart", async () => {
     const user = await createTestUser({ diet: "veg", allergens: ["peanut"] });
     await expect(addToCart(user, { dishId: peanutDishId, quantity: 1 })).rejects.toThrow(/allergen/i);
@@ -85,6 +95,12 @@ describe("Commerce domain integration tests (real Neon DB)", () => {
   it("blocks closed restaurants at addToCart", async () => {
     const user = await createTestUser({ diet: "nonveg", allergens: [] });
     await expect(addToCart(user, { dishId: closedDishId, quantity: 1 })).rejects.toThrow(/closed/i);
+  });
+
+  it("blocks restaurants outside opening hours at addToCart", async () => {
+    vi.setSystemTime(new Date("2026-12-27T02:00:00+05:30"));
+    const user = await createTestUser({ diet: "veg", allergens: [] });
+    await expect(addToCart(user, { dishId: openVegDishId, quantity: 1 })).rejects.toThrow(/closed/i);
   });
 
   it("enforces confirmationId single-use, cart change invalidation, expiry, and cross-user isolation", async () => {
