@@ -1,0 +1,56 @@
+{
+  "name": "agent_007",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "test": "vitest run",
+    "db:push": "drizzle-kit push",
+    "db:seed": "tsx src/db/seed.ts",
+    "evals": "tsx scripts/evals.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SiRa111/007.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/SiRa111/007/issues"
+  },
+  "homepage": "https://github.com/SiRa111/007#readme",
+  "dependencies": {
+    "@ai-sdk/google": "^4.0.149",
+    "@ai-sdk/react": "^4.0.216",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@neondatabase/serverless": "^1.2.2",
+    "ai": "^7.1.20",
+    "bcryptjs": "^3.0.3",
+    "drizzle-orm": "^0.45.4",
+    "gsap": "^3.15.1",
+    "lucide-react": "^1.96.0",
+    "next": "^16.5.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/bcryptjs": "^2.4.6",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "dotenv": "^18.0.10",
+    "drizzle-kit": "^0.31.11",
+    "postcss": "^8.5.35",
+    "tailwindcss": "^4.3.5",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

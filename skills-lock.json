@@ -1,0 +1,33 @@
+{
+  "skills": {
+    "interaction-design": {
+      "commit": "6bd882757248cbe78282d8625b61fec169bf3045",
+      "computedHash": "2f0c4351bcfb4b0d82edea9e01916d7388c9ac37ea5edb951b7c3a3afddf038c",
+      "skillPath": "plugins/ui-design/skills/interaction-design/SKILL.md",
+      "source": "wshobson/agents",
+      "sourceType": "github"
+    },
+    "ui-animation": {
+      "commit": "340e829872be0f85363f0e863ba966bcd5be287f",
+      "computedHash": "1c1ff7b4c78c20e9e4b8db30ced7b809d17c4be297c29f81c30cad91e41d67f3",
+      "skillPath": "skills/ui-animation/SKILL.md",
+      "source": "mblode/agent-skills",
+      "sourceType": "github"
+    },
+    "ui-design": {
+      "commit": "340e829872be0f85363f0e863ba966bcd5be287f",
+      "computedHash": "e94ea8f28c8295591b96891a58d1722abcf3ab96f5a2fae39bcdf217c78c221d",
+      "skillPath": "skills/ui-design/SKILL.md",
+      "source": "mblode/agent-skills",
+      "sourceType": "github"
+    },
+    "ui-verification": {
+      "commit": "340e829872be0f85363f0e863ba966bcd5be287f",
+      "computedHash": "09ad28450b2592482e16c123ed4ccf7b70ecca812dce451feef7a87f9b041eb6",
+      "skillPath": "skills/ui-verification/SKILL.md",
+      "source": "mblode/agent-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
