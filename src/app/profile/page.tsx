@@ -68,6 +68,16 @@ export default function ProfilePage() {
       if (!res.ok) throw new Error(data.error || "Update failed");
       setUser(data.user);
       setAllergensText((data.user.allergens || []).join(", "));
+      try {
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith("twg_genie_budget_ok_")) {
+            localStorage.removeItem(k);
+          }
+        }
+      } catch {
+        // Ignore storage errors
+      }
       setMessage("Profile saved.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save");

@@ -13,6 +13,8 @@ import {
   checkDietSafety,
   isExplicitConfirmation,
   normalizeAllergen,
+  tightenBudget,
+  tightenDiet,
 } from "@/lib/guardrails";
 import { dishes } from "@/db/schema";
 import { inArray } from "drizzle-orm";
@@ -492,8 +494,9 @@ export async function buildSystemPrompt(
         )[0] ?? null;
 
   const timeOfDay = getTimeOfDayContext();
-  const effectiveDiet = sess?.tightenedDiet ?? user.diet;
+  const effectiveDiet = tightenDiet(user.diet, sess?.tightenedDiet);
   const effectiveAllergens = [...new Set([...user.allergens, ...(sess?.extraAllergens ?? [])])];
+  const effectiveBudget = tightenBudget(user.defaultBudget, sess?.maxBudget);
 
   const cacheKey = `${user.id}:${user.city}:${effectiveDiet}:${effectiveAllergens.join(",")}`;
   const cached = promptDataCache.get(cacheKey);
@@ -570,7 +573,8 @@ HARD SAFETY & ALLERGY CONSTRAINTS (CHECK THESE FIRST BEFORE EVERYTHING ELSE):
 - Diet: ${effectiveDiet} (strictly enforced, cannot be loosened)
 - Forbidden Allergens: ${effectiveAllergens.join(", ") || "none"} (strictly enforced — any dish with these allergens or ingredients is FORBIDDEN)
 - City: ${user.city} | Delivery Address: ${user.address}
-- Effective Budget: ₹${sess?.maxBudget ? Math.min(user.defaultBudget, sess.maxBudget) : user.defaultBudget}${sess?.maxBudget && sess.maxBudget > user.defaultBudget ? ` (User also mentioned ₹${sess.maxBudget} in chat; if cart exceeds ₹${user.defaultBudget}, tell them to press OK on the Over-Budget popup)` : ""}
+- Effective Budget: ₹${effectiveBudget}${sess?.maxBudget && sess.maxBudget > user.defaultBudget ? ` (User also mentioned ₹${sess.maxBudget} in chat; if cart exceeds ₹${user.defaultBudget}, tell them to press OK on the Over-Budget popup)` : ""}
+- AUTHORITATIVE PROFILE STATE: The Diet, Forbidden Allergens, City, Delivery Address, and Effective Budget above reflect the user's CURRENT saved Profile right now. If earlier messages in the chat history mentioned a different diet, allergen, city, or budget (including any earlier refusal by you), IGNORE those outdated statements and strictly follow the current values above.
 - Current IST Time: ${timeOfDay} | Weather in ${user.city}: ${weatherSummary}
 - Current Live Cart (already fetched, no need to call view_cart unless cart changed): ${cartSummary}
 - Safe Recent Orders (filtered for current diet/allergens): ${pastSummary}

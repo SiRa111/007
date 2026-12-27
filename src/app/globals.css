@@ -234,26 +234,34 @@ button:focus-visible,
 }
 
 .browse-drawer {
-  display: grid;
-  grid-template-rows: 0fr;
+  display: block;
+  flex-shrink: 0;
+  width: 100%;
+  max-height: 0;
+  overflow: hidden;
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
   transition:
-    grid-template-rows 760ms cubic-bezier(0.4, 0, 0.2, 1),
-    opacity 620ms cubic-bezier(0.4, 0, 0.2, 1);
+    max-height 460ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0ms linear 460ms;
 }
 
 .browse-drawer-open {
-  grid-template-rows: 1fr;
+  max-height: 560px;
   opacity: 1;
+  visibility: visible;
   pointer-events: auto;
+  transition:
+    max-height 460ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0ms linear 0ms;
 }
 
 .browse-drawer-inner {
-  min-height: 0;
-  overflow: hidden;
-  transform: translateY(-16px);
-  transition: transform 760ms cubic-bezier(0.4, 0, 0.2, 1);
+  transform: translateY(-10px);
+  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .browse-drawer-open .browse-drawer-inner {
@@ -575,7 +583,9 @@ img[data-img-loaded="true"] {
   .card-img-zoom,
   .glass-hover-panel,
   .reveal-panel,
-  .page-transition {
+  .page-transition,
+  .browse-drawer,
+  .browse-drawer-inner {
     transition-duration: 0.01ms !important;
     transform: none !important;
   }

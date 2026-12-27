@@ -1,11 +1,12 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/db";
-import { users } from "@/db/schema";
+import { chatSessions, users } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { createBearerTokenForUser, getAuthContext, invalidateUserTokenCache } from "@/lib/auth";
 import { CITY_CENTERS } from "@/lib/geo";
 import { normalizeAllergenList } from "@/lib/guardrails";
+import { invalidateUserPromptCache } from "@/lib/genie-agent";
 import { invalidateUserConfirmations } from "@/services/commerce";
 
 const patchSchema = z.object({
@@ -91,7 +92,31 @@ export async function PATCH(req: Request) {
         isEvalUser: row.isEvalUser,
       };
       invalidateUserTokenCache(auth.user.id);
-      if (parsed.data.diet !== undefined || parsed.data.allergens !== undefined) {
+      invalidateUserPromptCache(auth.user.id);
+
+      const sessionReset: Partial<typeof chatSessions.$inferInsert> = {
+        lastPreviewId: null,
+        lastPreviewAt: null,
+        budgetAcked: false,
+        highValueAcked: false,
+        updatedAt: new Date(),
+      };
+      if (parsed.data.diet !== undefined) sessionReset.tightenedDiet = null;
+      if (parsed.data.allergens !== undefined) sessionReset.extraAllergens = [];
+      if (parsed.data.defaultBudget !== undefined) sessionReset.maxBudget = null;
+
+      await db
+        .update(chatSessions)
+        .set(sessionReset)
+        .where(eq(chatSessions.userId, auth.user.id));
+
+      if (
+        parsed.data.diet !== undefined ||
+        parsed.data.allergens !== undefined ||
+        parsed.data.city !== undefined ||
+        parsed.data.address !== undefined ||
+        parsed.data.defaultBudget !== undefined
+      ) {
         await invalidateUserConfirmations(auth.user.id);
       }
     }

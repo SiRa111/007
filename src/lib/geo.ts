@@ -61,11 +61,28 @@ export function isWithinOpenHours(openHours: string, now: Date = new Date()): bo
   return currentMin >= startMin || currentMin <= endMin;
 }
 
+function getRestaurantClockNow(explicitNow?: Date): Date {
+  if (process.env.NODE_ENV !== "production") {
+    const raw = process.env.TWIGGY_TEST_IST_TIME?.trim();
+    if (raw) {
+      const hhmm = raw.match(/^(\d{2}):(\d{2})$/);
+      if (hhmm) {
+        return new Date(`2026-12-27T${hhmm[1]}:${hhmm[2]}:00+05:30`);
+      }
+      const parsed = new Date(raw);
+      if (!Number.isNaN(parsed.getTime())) {
+        return parsed;
+      }
+    }
+  }
+  return explicitNow ?? new Date();
+}
+
 export function isRestaurantOpenNow(
   isOpenFlag: boolean,
   openHours: string,
-  now: Date = new Date()
+  now?: Date
 ): boolean {
   if (!isOpenFlag) return false;
-  return isWithinOpenHours(openHours, now);
+  return isWithinOpenHours(openHours, getRestaurantClockNow(now));
 }

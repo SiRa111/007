@@ -346,12 +346,6 @@ export default function GeniePage() {
       const data = await res.json();
       const list: RestaurantCard[] = data.restaurants || [];
       setRestaurants(list);
-      if (typeof window !== "undefined") {
-        for (const r of list) {
-          const img = new window.Image();
-          img.src = getRestaurantImage(r.id, r.name, r.cuisine).src;
-        }
-      }
     }
   }
 
@@ -572,7 +566,6 @@ export default function GeniePage() {
             router.push("/onboarding");
             return;
           }
-          loadRestaurants();
           const email = d.user.email as string;
           setUserEmail(email);
           try {
@@ -981,10 +974,10 @@ export default function GeniePage() {
           {/* Collapsible Restaurant & Dish Cards (smooth slide down & slide up) */}
           <div
             aria-hidden={!showBrowse}
-            className={`browse-drawer ${showBrowse && !browseSwitching ? "browse-drawer-open" : ""}`}
+            className={`browse-drawer shrink-0 ${showBrowse ? "browse-drawer-open" : ""}`}
           >
             <div className="browse-drawer-inner">
-              <div className="max-h-[620px] overflow-y-auto border-b border-[#e5e7eb] bg-[#eeece7]/50 p-4 sm:p-6">
+              <div className="max-h-[55vh] overflow-y-auto border-b border-[#e5e7eb] bg-[#eeece7]/50 p-4 sm:p-6 lg:max-h-[420px]">
               {!selectedRest && (
                 <div className="mb-4 flex items-center gap-2 rounded-full border border-[#d1d5db] bg-white px-3.5 py-2">
                   <Search className="h-4 w-4 shrink-0 text-[#75758a]" />
@@ -1098,7 +1091,7 @@ export default function GeniePage() {
                               alt={img.alt}
                               fill
                               unoptimized
-                              loading="eager"
+                              loading="lazy"
                               sizes="(max-width: 640px) 90vw, 320px"
                               className={`card-img-zoom object-cover ${
                                 isUnavailable ? "grayscale" : ""
@@ -1252,7 +1245,7 @@ export default function GeniePage() {
                               alt={img.alt}
                               fill
                               unoptimized
-                              loading="eager"
+                              loading="lazy"
                               sizes="(max-width: 640px) 90vw, 320px"
                               className={`card-img-zoom object-cover ${
                                 isUnavailable ? "grayscale" : ""
@@ -1374,7 +1367,7 @@ export default function GeniePage() {
                             alt={`${r.name} (${r.cuisine})`}
                             fill
                             unoptimized
-                            loading="eager"
+                            loading="lazy"
                             sizes="(max-width: 640px) 90vw, 260px"
                             className={`card-img-zoom object-cover ${
                               isClosed ? "grayscale opacity-75" : ""
