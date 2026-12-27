@@ -185,6 +185,20 @@ export async function createMcpClientForSession(
   return { client, transport };
 }
 
+async function withTimeout<T>(promise: Promise<T>, ms: number, code: string, msg: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new DomainError(code, msg, 504)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function buildGenieTools(params: {
   mcpClient?: Client;
   user?: AuthUser;
@@ -225,14 +239,26 @@ export async function buildGenieTools(params: {
         let data: unknown;
         switch (name) {
           case "search_restaurants":
-            data = { restaurants: await searchRestaurants(user, args as never, sessionConstraints) };
+            data = {
+              restaurants: await withTimeout(
+                searchRestaurants(user, args as never, sessionConstraints),
+                20_000,
+                "SEARCH_TIMEOUT",
+                "Couldn't finish, try again"
+              ),
+            };
             break;
           case "get_menu":
-            data = await getMenu(
-              user,
-              String(args.restaurantId ?? ""),
-              args as never,
-              sessionConstraints
+            data = await withTimeout(
+              getMenu(
+                user,
+                String(args.restaurantId ?? ""),
+                args as never,
+                sessionConstraints
+              ),
+              20_000,
+              "SEARCH_TIMEOUT",
+              "Couldn't finish, try again"
             );
             break;
           case "add_to_cart":

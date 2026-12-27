@@ -81,7 +81,7 @@ describe("Commerce domain integration tests (real Neon DB)", () => {
   beforeEach(() => {
     // Fixed 14:00 IST so daytime restaurants (e.g. 10:00-23:00) are open regardless of wall-clock time.
     vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date("2026-12-27T14:00:00+05:30"));
+    vi.setSystemTime(new Date("2099-12-27T14:00:00+05:30"));
   });
 
   afterEach(() => {
@@ -100,7 +100,7 @@ describe("Commerce domain integration tests (real Neon DB)", () => {
   });
 
   it("blocks restaurants outside opening hours at addToCart", async () => {
-    vi.setSystemTime(new Date("2026-12-27T02:00:00+05:30"));
+    vi.setSystemTime(new Date("2099-12-27T02:00:00+05:30"));
     const user = await createTestUser({ diet: "veg", allergens: [] });
     await expect(addToCart(user, { dishId: openVegDishId, quantity: 1 })).rejects.toThrow(/closed/i);
   });

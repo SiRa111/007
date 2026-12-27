@@ -225,6 +225,7 @@ export default function GeniePage() {
   } | null>(null);
   const [cartBusyDishId, setCartBusyDishId] = useState<string | null>(null);
   const [cartActionError, setCartActionError] = useState<string | null>(null);
+  const [chatTimeoutError, setChatTimeoutError] = useState<string | null>(null);
   const [cartToast, setCartToast] = useState<string | null>(null);
   const cartToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [activeOrder, setActiveOrder] = useState<{
@@ -277,9 +278,15 @@ export default function GeniePage() {
     [sessionId, budgetApprovedInSession]
   );
 
-  const { messages, setMessages, sendMessage, status, error } = useChat({
+  const { messages, setMessages, sendMessage, status, error, stop } = useChat({
     id: sessionId,
     transport,
+    onError: (err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/timeout|abort|couldn't finish/i.test(msg)) {
+        setChatTimeoutError("Couldn't finish, try again");
+      }
+    },
     onFinish: ({ message }) => {
       refreshCart();
       for (const part of message.parts) {
@@ -349,6 +356,16 @@ export default function GeniePage() {
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, status]);
+
+  // 20s client-side timeout guard: stop hanging stream, remove status bubble, re-enable Send; never auto-retry
+  useEffect(() => {
+    if (status !== "streaming" && status !== "submitted") return;
+    const timer = setTimeout(() => {
+      stop();
+      setChatTimeoutError("Couldn't finish, try again");
+    }, 20_500);
+    return () => clearTimeout(timer);
+  }, [status, stop]);
 
   async function refreshCart(resetBudget = false) {
     const res = await fetch(
@@ -735,6 +752,7 @@ export default function GeniePage() {
     interimTextRef.current = "";
     stopLiveMic();
     setInput("");
+    setChatTimeoutError(null);
     sendMessage({ text });
   }
 
@@ -1708,8 +1726,8 @@ export default function GeniePage() {
               const isWorkingOnTools =
                 m.role === "assistant" &&
                 textParts.length === 0 &&
-                (m.parts.some((p) => isToolUIPart(p)) ||
-                  (isLastMsg && (status === "streaming" || status === "submitted")));
+                isLastMsg &&
+                (status === "streaming" || status === "submitted");
 
               if (m.role === "assistant" && textParts.length === 0 && !isWorkingOnTools) {
                 return null;
@@ -1961,9 +1979,9 @@ export default function GeniePage() {
                 </div>
               );
             })()}
-            {(error || micError) && (
-              <div className="rounded-[8px] bg-[#b30000]/10 px-4 py-2 text-xs text-[#b30000]">
-                {error?.message || micError}
+            {(chatTimeoutError || error || micError) && (
+              <div role="alert" className="rounded-[8px] bg-[#b30000]/10 px-4 py-2 text-xs text-[#b30000]">
+                {chatTimeoutError || error?.message || micError}
               </div>
             )}
             <div ref={messagesEndRef} />
