@@ -67,7 +67,7 @@ export default function SignupPage() {
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 className="mt-1 w-full rounded-[8px] border border-[#d9d9dd] px-3 py-2 text-sm focus:border-[#9b60aa] focus:outline-none"
-                placeholder="Simran Rawat"
+                placeholder="Hamza Ali"
               />
             </div>
             <div>
@@ -81,7 +81,7 @@ export default function SignupPage() {
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 className="mt-1 w-full rounded-[8px] border border-[#d9d9dd] px-3 py-2 text-sm focus:border-[#9b60aa] focus:outline-none"
-                placeholder="simran@example.com"
+                placeholder="dhurandhar@gmail.com"
               />
             </div>
             <div>

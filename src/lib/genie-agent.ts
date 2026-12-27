@@ -308,14 +308,17 @@ export async function buildGenieTools(params: {
   const tools = {
     search_restaurants: tool({
       description:
-        "Search open restaurants in the user's city filtered by cuisine, vegOnly, maxPrice, minRating, maxEtaMinutes, or query.",
+        "Search open restaurants and their safe dishes (already filtered for user's diet & allergens). Returns restaurant info plus topSafeDishes with dishId, name, price, spiceLevel (1-5), vegType, and etaMinutes—so you do NOT need get_menu afterward unless the user asks for a specific restaurant's full menu.",
       inputSchema: z.object({
         city: z.string().optional(),
         cuisine: z.string().optional(),
         vegOnly: z.boolean().optional(),
         maxPrice: z.number().int().positive().optional(),
+        maxPriceBand: z.number().int().min(1).max(3).optional(),
         minRating: z.number().min(0).max(5).optional(),
         maxEtaMinutes: z.number().int().positive().optional(),
+        minSpice: z.number().int().min(1).max(5).optional(),
+        maxSpice: z.number().int().min(1).max(5).optional(),
         query: z.string().optional(),
       }),
       execute: async (args) => callTool("search_restaurants", args),
@@ -588,6 +591,7 @@ HARD SAFETY & ALLERGY CONSTRAINTS (CHECK THESE FIRST BEFORE EVERYTHING ELSE):
 - City: ${user.city} | Delivery Address: ${user.address}
 - Effective Budget: ₹${effectiveBudget}${sess?.maxBudget && sess.maxBudget > user.defaultBudget ? ` (User also mentioned ₹${sess.maxBudget} in chat; if cart exceeds ₹${user.defaultBudget}, tell them to press OK on the Over-Budget popup)` : ""}
 - AUTHORITATIVE PROFILE STATE: The Diet, Forbidden Allergens, City, Delivery Address, and Effective Budget above reflect the user's CURRENT saved Profile right now. If earlier messages in the chat history mentioned a different diet, allergen, city, or budget (including any earlier refusal by you), IGNORE those outdated statements and strictly follow the current values above.
+- FAST SEARCH & BREVITY: search_restaurants already returns topSafeDishes with dishId, name, price, spiceLevel, and etaMinutes—do NOT call get_menu after search_restaurants unless the user specifically asks for a restaurant's full menu. Keep replies to 2–3 short lines max (the UI renders dish cards automatically from search results). Include the brief cross-contamination note when suggesting dishes.
 - Current IST Time: ${timeOfDay} | Weather in ${user.city}: ${weatherSummary}
 - Current Live Cart (already fetched, no need to call view_cart unless cart changed): ${cartSummary}
 - Safe Recent Orders (filtered for current diet/allergens): ${pastSummary}
@@ -672,11 +676,13 @@ export async function runGenieTurnNonStreaming(params: {
     budgetApprovedByButton: params.budgetApprovedByButton,
   });
 
+  const recentMessages = params.messages.slice(-8);
+
   const invoke = async (useFallback: boolean) =>
     generateText({
       model: getGeminiLanguageModel(useFallback),
       system,
-      messages: params.messages,
+      messages: recentMessages,
       tools,
       stopWhen: stepCountIs(8),
       abortSignal: AbortSignal.timeout(20_000),
@@ -764,6 +770,8 @@ export async function runGenieTurnStreaming(params: {
     toolCallLogs,
   });
 
+  const recentMessages = params.messages.slice(-8);
+
   let lastStepAt = performance.now();
   const runStream = (useFallback: boolean) => {
     const modelId =
@@ -774,7 +782,7 @@ export async function runGenieTurnStreaming(params: {
     return streamText({
       model: getGeminiLanguageModel(useFallback),
       system,
-      messages: params.messages,
+      messages: recentMessages,
       tools,
       stopWhen: stepCountIs(5),
       abortSignal: AbortSignal.timeout(20_000),

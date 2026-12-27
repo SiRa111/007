@@ -72,6 +72,8 @@ export interface SearchRestaurantsInput {
   maxPriceBand?: number;
   minRating?: number;
   maxEtaMinutes?: number;
+  minSpice?: number;
+  maxSpice?: number;
   query?: string;
   onlyOpen?: boolean;
   limit?: number;
@@ -82,17 +84,34 @@ let catalogCache: {
   dishes: Array<typeof dishes.$inferSelect>;
   cachedAt: number;
 } | null = null;
+let catalogInflight: Promise<{
+  restaurants: Array<typeof restaurants.$inferSelect>;
+  dishes: Array<typeof dishes.$inferSelect>;
+  cachedAt: number;
+}> | null = null;
 
 async function getCachedCatalog() {
   if (catalogCache && Date.now() - catalogCache.cachedAt < 120_000) {
     return catalogCache;
   }
-  const [allRestaurants, allDishes] = await Promise.all([
-    db.select().from(restaurants),
-    db.select().from(dishes),
-  ]);
-  catalogCache = { restaurants: allRestaurants, dishes: allDishes, cachedAt: Date.now() };
-  return catalogCache;
+  if (!catalogInflight) {
+    catalogInflight = Promise.all([
+      db.select().from(restaurants),
+      db.select().from(dishes),
+    ])
+      .then(([allRestaurants, allDishes]) => {
+        catalogCache = { restaurants: allRestaurants, dishes: allDishes, cachedAt: Date.now() };
+        return catalogCache;
+      })
+      .finally(() => {
+        catalogInflight = null;
+      });
+  }
+  return catalogInflight;
+}
+
+export function warmCatalogCache() {
+  return getCachedCatalog().catch(() => null);
 }
 
 export async function searchRestaurants(
@@ -117,6 +136,35 @@ export async function searchRestaurants(
 
   const now = new Date();
   const q = input.query?.trim().toLowerCase();
+  const STOP_WORDS = new Set([
+    "non-veg",
+    "nonveg",
+    "veg",
+    "vegetarian",
+    "jain",
+    "healthy",
+    "spicy",
+    "mild",
+    "curry",
+    "dish",
+    "dishes",
+    "food",
+    "option",
+    "options",
+    "meal",
+    "cheap",
+    "best",
+    "top",
+    "good",
+    "something",
+  ]);
+  const qTokens = q
+    ? q
+        .split(/\s+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 2 && !STOP_WORDS.has(t))
+    : [];
+  const effectiveTokens = qTokens.length > 0 ? qTokens : q ? [q] : [];
 
   const results = [];
   for (const r of allRestaurants) {
@@ -137,18 +185,24 @@ export async function searchRestaurants(
       const allergenCheck = checkAllergenSafety(d.allergens, effective.allergens, d.name);
       if (!allergenCheck.ok) return false;
       if (input.maxPrice != null && d.price > input.maxPrice) return false;
+      if (input.minSpice != null && d.spiceLevel < input.minSpice) return false;
+      if (input.maxSpice != null && d.spiceLevel > input.maxSpice) return false;
       return true;
     });
 
     if (safeDishes.length === 0) continue;
 
     const matchingDishes = q
-      ? safeDishes.filter((d) => d.name.toLowerCase().includes(q))
+      ? safeDishes.filter((d) => {
+          const nameLower = d.name.toLowerCase();
+          return nameLower.includes(q) || effectiveTokens.some((tok) => nameLower.includes(tok));
+        })
       : safeDishes;
 
     if (q) {
+      const restText = `${r.name} ${r.cuisine}`.toLowerCase();
       const matchesRest =
-        r.name.toLowerCase().includes(q) || r.cuisine.toLowerCase().includes(q);
+        restText.includes(q) || effectiveTokens.some((tok) => restText.includes(tok));
       if (!matchesRest && matchingDishes.length === 0) continue;
     }
 

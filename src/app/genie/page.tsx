@@ -1742,11 +1742,132 @@ export default function GeniePage() {
                 ? "Ordering..."
                 : (activeToolName && toolStatusMap[activeToolName]) || "Preparing to larp...";
 
+              const searchCards: Array<{
+                id: string;
+                name: string;
+                price: number;
+                spiceLevel: number;
+                etaMinutes: number;
+                restaurantName: string;
+                cuisine: string;
+              }> = [];
+              if (m.role === "assistant") {
+                for (const part of m.parts) {
+                  if (!isToolUIPart(part) || part.state !== "output-available") continue;
+                  const out = part.output as {
+                    ok?: boolean;
+                    data?: {
+                      restaurants?: Array<{
+                        name: string;
+                        cuisine: string;
+                        etaMinutes: number;
+                        topSafeDishes?: Array<{
+                          id: string;
+                          name: string;
+                          price: number;
+                          spiceLevel: number;
+                          etaMinutes?: number;
+                        }>;
+                      }>;
+                      restaurant?: { name: string; cuisine: string };
+                      dishes?: Array<{
+                        id: string;
+                        name: string;
+                        price: number;
+                        spiceLevel: number;
+                        etaMinutes: number;
+                      }>;
+                    };
+                  };
+                  if (!out?.ok || !out?.data) continue;
+                  if (part.type === "tool-search_restaurants" && out.data.restaurants) {
+                    for (const r of out.data.restaurants) {
+                      for (const d of r.topSafeDishes ?? []) {
+                        if (searchCards.length >= 6) break;
+                        if (searchCards.some((x) => x.id === d.id)) continue;
+                        searchCards.push({
+                          id: d.id,
+                          name: d.name,
+                          price: d.price,
+                          spiceLevel: d.spiceLevel,
+                          etaMinutes: d.etaMinutes ?? r.etaMinutes,
+                          restaurantName: r.name,
+                          cuisine: r.cuisine,
+                        });
+                      }
+                    }
+                  } else if (part.type === "tool-get_menu" && out.data.dishes && out.data.restaurant) {
+                    for (const d of out.data.dishes) {
+                      if (searchCards.length >= 6) break;
+                      if (searchCards.some((x) => x.id === d.id)) continue;
+                      searchCards.push({
+                        id: d.id,
+                        name: d.name,
+                        price: d.price,
+                        spiceLevel: d.spiceLevel,
+                        etaMinutes: d.etaMinutes,
+                        restaurantName: out.data.restaurant.name,
+                        cuisine: out.data.restaurant.cuisine,
+                      });
+                    }
+                  }
+                }
+              }
+
               return (
                 <div
                   key={m.id}
                   className={`flex flex-col ${m.role === "user" ? "items-end" : "items-start"}`}
                 >
+                  {searchCards.length > 0 && (
+                    <div className="mb-2 grid w-full max-w-[92%] grid-cols-2 gap-2 sm:grid-cols-3">
+                      {searchCards.map((d) => {
+                        const img = getDishImage(d.name, d.cuisine);
+                        const isDishBusy = cartBusyDishId === d.id;
+                        return (
+                          <div
+                            key={d.id}
+                            className="cart-item-enter relative overflow-hidden rounded-[12px] border border-[#e5e7eb] bg-white shadow-xs"
+                          >
+                            <div className="relative h-24 w-full">
+                              <Image
+                                src={img.src}
+                                alt={img.alt}
+                                fill
+                                unoptimized
+                                loading="lazy"
+                                sizes="180px"
+                                onError={(e) => {
+                                  const el = e.currentTarget;
+                                  if (el.dataset.fbApplied) return;
+                                  el.dataset.fbApplied = "1";
+                                  el.src = img.fallbackSrc;
+                                }}
+                                className="object-cover"
+                              />
+                              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-black/75 to-transparent" />
+                              <button
+                                type="button"
+                                aria-label="Add dish"
+                                disabled={isDishBusy}
+                                onClick={() => handleQuickCart(d.id, "add", 1)}
+                                className="orb-btn absolute bottom-1.5 right-1.5 !h-7 !w-7 !text-base"
+                              >
+                                +
+                              </button>
+                            </div>
+                            <div className="p-2">
+                              <p className="truncate text-xs font-medium text-[#17171c]">{d.name}</p>
+                              <p className="truncate text-[10px] text-[#75758a]">{d.restaurantName}</p>
+                              <p className="mt-0.5 text-[11px] font-medium text-[#17171c]">
+                                ₹{d.price} · {d.etaMinutes}m · Spice {d.spiceLevel}/5
+                              </p>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                   <div
                     className={`max-w-[85%] rounded-[16px] px-4 py-3 text-sm leading-relaxed ${
                       m.role === "user"

@@ -7,7 +7,7 @@ import { createBearerTokenForUser, getAuthContext, invalidateUserTokenCache } fr
 import { CITY_CENTERS } from "@/lib/geo";
 import { normalizeAllergenList } from "@/lib/guardrails";
 import { invalidateUserPromptCache } from "@/lib/genie-agent";
-import { invalidateUserConfirmations } from "@/services/commerce";
+import { invalidateUserConfirmations, warmCatalogCache } from "@/services/commerce";
 
 const patchSchema = z.object({
   name: z.string().min(1).max(100).optional(),
@@ -25,6 +25,7 @@ export async function GET(req: Request) {
   if (!auth) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
+  void warmCatalogCache();
   return NextResponse.json({
     user: auth.user,
     mcpToken: auth.rawToken,
