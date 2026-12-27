@@ -253,7 +253,7 @@ export function getRestaurantImage(
   restaurantId: string,
   restaurantName: string,
   cuisine: string
-): { src: string; alt: string } {
+): { src: string; fallbackSrc: string; alt: string } {
   const pool =
     RESTAURANT_UNIQUE_IMAGES.length > 0 ? RESTAURANT_UNIQUE_IMAGES : RESTAURANT_IMAGE_POOL;
   const numMatch = restaurantId.match(/\d+/);
@@ -263,6 +263,7 @@ export function getRestaurantImage(
       pool.length;
   return {
     src: pool[idx],
+    fallbackSrc: getCuisineImage(cuisine).src,
     alt: `${restaurantName} (${cuisine})`,
   };
 }

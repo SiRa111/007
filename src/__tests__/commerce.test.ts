@@ -11,7 +11,9 @@ import {
   placeOrder,
   previewOrder,
   trackOrder,
+  viewCart,
 } from "@/services/commerce";
+import { extractConstraintsFromMessage } from "@/lib/genie-agent";
 
 async function createTestUser(overrides: Partial<AuthUser> = {}): Promise<AuthUser> {
   const id = crypto.randomUUID();
@@ -152,5 +154,22 @@ describe("Commerce domain integration tests (real Neon DB)", () => {
       const order = await placeOrder(user, { confirmationId: preview.confirmationId, confirmHighValue: true });
       expect(order.status).toBe("PLACED");
     }
+  }, 15000);
+
+  it("rechecks cart and warns about unsafe items when profile allergens or diet change, and does not treat non-vegetarian as veg", async () => {
+    expect(extractConstraintsFromMessage("I switched to non-vegetarian").diet).toBeUndefined();
+
+    const user = await createTestUser({ diet: "veg", allergens: [], defaultBudget: 5000 });
+    await addToCart(user, { dishId: peanutDishId, quantity: 1 });
+
+    // User adds peanut allergy in Profile while peanut dish is already in cart
+    const updatedUser: AuthUser = { ...user, allergens: ["peanut"] };
+    const cart = await viewCart(updatedUser);
+    expect(cart.items.length).toBe(1);
+    expect((cart as { hasUnsafeItems?: boolean }).hasUnsafeItems).toBe(true);
+    expect((cart as { unsafeItems?: Array<{ dishId: string }> }).unsafeItems?.some((u) => u.dishId === peanutDishId)).toBe(true);
+
+    // Ordering the now-unsafe cart must be blocked
+    await expect(previewOrder(updatedUser)).rejects.toThrow(/allergen/i);
   }, 15000);
 });

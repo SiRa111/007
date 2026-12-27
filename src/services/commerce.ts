@@ -435,6 +435,8 @@ export async function viewCart(user: AuthUser, session?: SessionConstraints) {
       budget: getEffectiveConstraints(user, session).budget,
       overBudget: false,
       requiresHighValueConfirmation: false,
+      hasUnsafeItems: false,
+      unsafeItems: [],
     };
   }
 
@@ -462,23 +464,45 @@ export async function viewCart(user: AuthUser, session?: SessionConstraints) {
       budget: getEffectiveConstraints(user, session).budget,
       overBudget: false,
       requiresHighValueConfirmation: false,
+      hasUnsafeItems: false,
+      unsafeItems: [],
     };
   }
 
-  const items = rows.map(({ item, dish }) => ({
-    dishId: dish.id,
-    name: sanitizeUntrustedText(dish.name),
-    quantity: item.quantity,
-    unitPrice: dish.price,
-    lineTotal: dish.price * item.quantity,
-    vegType: dish.vegType,
-    prepMinutes: dish.prepMinutes,
-  }));
+  const effective = getEffectiveConstraints(user, session);
+  const unsafeItems: Array<{ dishId: string; name: string; code: string; reason: string }> = [];
+
+  const items = rows.map(({ item, dish }) => {
+    const cleanName = sanitizeUntrustedText(dish.name);
+    const dietCheck = checkDietSafety(
+      { vegType: dish.vegType, jainFriendly: dish.jainFriendly, allergens: dish.allergens },
+      effective.diet
+    );
+    const allergenCheck = checkAllergenSafety(dish.allergens, effective.allergens, dish.name);
+    const violation = !dietCheck.ok ? dietCheck : !allergenCheck.ok ? allergenCheck : null;
+    if (violation) {
+      unsafeItems.push({
+        dishId: dish.id,
+        name: cleanName,
+        code: violation.code ?? "SAFETY_VIOLATION",
+        reason: violation.reason ?? "Violates current profile constraints.",
+      });
+    }
+    return {
+      dishId: dish.id,
+      name: cleanName,
+      quantity: item.quantity,
+      unitPrice: dish.price,
+      lineTotal: dish.price * item.quantity,
+      vegType: dish.vegType,
+      prepMinutes: dish.prepMinutes,
+      unsafeReason: violation?.reason ?? null,
+    };
+  });
 
   const totalAmount = items.reduce((sum, i) => sum + i.lineTotal, 0);
   const maxPrep = Math.max(...items.map((i) => i.prepMinutes));
   const etaMinutes = estimateDeliveryEtaMinutes(maxPrep, rest.lat, rest.lng, user.lat, user.lng);
-  const effective = getEffectiveConstraints(user, session);
 
   return {
     restaurant: {
@@ -494,6 +518,8 @@ export async function viewCart(user: AuthUser, session?: SessionConstraints) {
     budget: effective.budget,
     overBudget: totalAmount > effective.budget,
     requiresHighValueConfirmation: totalAmount > 2000,
+    hasUnsafeItems: unsafeItems.length > 0,
+    unsafeItems,
   };
 }
 
@@ -693,7 +719,11 @@ export async function placeOrder(
     );
   }
 
-  if (liveTotal > effective.budget && !input.approveOverBudget) {
+  const isOverBudget = liveTotal > effective.budget;
+  const isHighValue = liveTotal > 2000;
+  const alreadyApprovedOverBudget = tokenRow.overBudgetApprovedAt !== null;
+
+  if (isOverBudget && !alreadyApprovedOverBudget && !input.approveOverBudget) {
     throw new DomainError(
       "OVER_BUDGET_APPROVAL_REQUIRED",
       `Order total ₹${liveTotal} exceeds your budget of ₹${effective.budget}. Ask the user to explicitly approve the over-budget amount and pass approveOverBudget: true.`,
@@ -701,7 +731,27 @@ export async function placeOrder(
     );
   }
 
-  if (liveTotal > 2000 && !input.confirmHighValue) {
+  if (isOverBudget && !alreadyApprovedOverBudget && input.approveOverBudget && isHighValue) {
+    // Record over-budget approval for this exact preview (cartHash + totalAmount),
+    // then require a separate second confirmation for orders above ₹2,000.
+    await db
+      .update(confirmationTokens)
+      .set({ overBudgetApprovedAt: new Date() })
+      .where(
+        and(
+          eq(confirmationTokens.id, input.confirmationId),
+          eq(confirmationTokens.userId, user.id),
+          isNull(confirmationTokens.usedAt)
+        )
+      );
+    throw new DomainError(
+      "HIGH_VALUE_CONFIRMATION_REQUIRED",
+      `Over-budget approval recorded for ₹${liveTotal}. Because this order exceeds ₹2,000, a second, separate confirmation is required (call place_order again with confirmHighValue: true).`,
+      400
+    );
+  }
+
+  if (isHighValue && !input.confirmHighValue) {
     throw new DomainError(
       "HIGH_VALUE_CONFIRMATION_REQUIRED",
       `Order total ₹${liveTotal} exceeds ₹2,000. A second, separate confirmation is required (pass confirmHighValue: true).`,

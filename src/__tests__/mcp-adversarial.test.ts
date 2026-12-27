@@ -213,4 +213,64 @@ describe("Direct /mcp adversarial & boundary tests", () => {
     expect(isExplicitConfirmation("kar do yaar isko add kar do aur bhi add karna hai")).toBe(false);
     expect(isExplicitConfirmation("haan order place kar do")).toBe(true);
   });
+
+  it("enforces separate over-budget and >₹2000 confirmations via /mcp and cancels both on cart change", async () => {
+    const token = await mintToken({
+      diet: "veg",
+      allergens: [],
+      city: "Bengaluru",
+      budget: 500,
+    });
+    const restRes = await callMcpTool(token, "search_restaurants", { limit: 1 });
+    const restId = restRes.payload.data.restaurants[0].id;
+    const menuRes = await callMcpTool(token, "get_menu", { restaurantId: restId });
+    const dish = menuRes.payload.data.dishes[0];
+    const qtyForHighValue = Math.max(2, Math.ceil(2050 / dish.price));
+
+    await callMcpTool(token, "add_to_cart", { dishId: dish.id, quantity: qtyForHighValue });
+    const prev1 = await callMcpTool(token, "preview_order");
+    expect(prev1.payload.data.overBudget).toBe(true);
+    expect(prev1.payload.data.requiresHighValueConfirmation).toBe(true);
+    const conf1 = prev1.payload.data.confirmationId;
+
+    // 1. Passing BOTH flags in one call must still require the second separate confirmation
+    const combinedCall = await callMcpTool(token, "place_order", {
+      confirmationId: conf1,
+      approveOverBudget: true,
+      confirmHighValue: true,
+    });
+    expect(combinedCall.isError).toBe(true);
+    expect(combinedCall.payload.code).toBe("HIGH_VALUE_CONFIRMATION_REQUIRED");
+
+    // 2. Changing cart between the two approvals cancels BOTH approvals
+    await callMcpTool(token, "add_to_cart", {
+      dishId: dish.id,
+      quantity: qtyForHighValue + 1,
+      action: "set_quantity",
+    });
+    const staleAttempt = await callMcpTool(token, "place_order", {
+      confirmationId: conf1,
+      approveOverBudget: true,
+      confirmHighValue: true,
+    });
+    expect(staleAttempt.isError).toBe(true);
+    expect(["CONFIRMATION_EXPIRED", "CART_CHANGED", "CONFIRMATION_ALREADY_USED"]).toContain(staleAttempt.payload.code);
+
+    // 3. New preview -> step 1 (over-budget) -> step 2 (high-value) succeeds
+    const prev2 = await callMcpTool(token, "preview_order");
+    const conf2 = prev2.payload.data.confirmationId;
+    const step1 = await callMcpTool(token, "place_order", {
+      confirmationId: conf2,
+      approveOverBudget: true,
+    });
+    expect(step1.isError).toBe(true);
+    expect(step1.payload.code).toBe("HIGH_VALUE_CONFIRMATION_REQUIRED");
+
+    const step2 = await callMcpTool(token, "place_order", {
+      confirmationId: conf2,
+      confirmHighValue: true,
+    });
+    expect(step2.isError).toBe(false);
+    expect(step2.payload.data.order.status).toBe("PLACED");
+  }, 25000);
 });

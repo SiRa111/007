@@ -119,6 +119,7 @@ export const confirmationTokens = pgTable("confirmation_tokens", {
     .references(() => users.id, { onDelete: "cascade" }),
   cartHash: text("cart_hash").notNull(),
   totalAmount: integer("total_amount").notNull(),
+  overBudgetApprovedAt: timestamp("over_budget_approved_at"),
   usedAt: timestamp("used_at"),
   expiresAt: timestamp("expires_at").notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),

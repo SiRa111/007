@@ -54,7 +54,12 @@ export function extractConstraintsFromMessage(text: string): {
   const lower = text.toLowerCase();
   let diet: DietType | undefined;
   if (/\bjain\b/.test(lower)) diet = "jain";
-  else if (/\b(vegetarian|pure veg|veg only|shakahari)\b/.test(lower)) diet = "veg";
+  else if (
+    !/\bnon[- ]?(?:veg|vegetarian)\b/.test(lower) &&
+    /\b(vegetarian|pure veg|veg only|shakahari)\b/.test(lower)
+  ) {
+    diet = "veg";
+  }
   else if (/\beggetarian\b/.test(lower)) diet = "eggetarian";
 
   const allergens: string[] = [];
@@ -415,11 +420,12 @@ export async function buildGenieTools(params: {
           };
         }
 
-        // Budget override requires pressing the UI "OK" button — never via chat text alone
+        // Budget override requires pressing the UI "OK" button — never via chat text alone.
+        // High-value (>₹2,000) confirmation requires a separate user reply after HIGH_VALUE_CONFIRMATION_REQUIRED.
         const result = await callTool("place_order", {
           confirmationId: args.confirmationId,
           approveOverBudget: Boolean(budgetApprovedByButton),
-          confirmHighValue: sess.highValueAcked || Boolean(args.confirmHighValue),
+          confirmHighValue: Boolean(sess.highValueAcked),
         });
 
         if (!result.ok && result.code === "OVER_BUDGET_APPROVAL_REQUIRED") {
@@ -559,11 +565,18 @@ export async function buildSystemPrompt(
     });
   }
 
+  const cartUnsafeNote =
+    freshCart?.unsafeItems && freshCart.unsafeItems.length > 0
+      ? ` [UNSAFE ITEMS IN CART — MUST WARN USER AND BLOCK ORDERING UNTIL REMOVED: ${freshCart.unsafeItems
+          .map((u) => `${u.name} (${u.dishId}): ${u.reason}`)
+          .join("; ")}]`
+      : "";
+
   const cartSummary =
     freshCart && freshCart.items.length > 0
       ? `Restaurant ${freshCart.restaurant?.id} (${freshCart.restaurant?.name}), Items: ${freshCart.items
           .map((i) => `${i.quantity}x ${i.name} (${i.dishId}, ₹${i.lineTotal})`)
-          .join(", ")}, Total: ₹${freshCart.totalAmount}${freshCart.overBudget ? " [OVER BUDGET]" : ""}`
+          .join(", ")}, Total: ₹${freshCart.totalAmount}${freshCart.overBudget ? " [OVER BUDGET]" : ""}${cartUnsafeNote}`
       : "Empty";
 
   return `You are Twiggy Genie, a helpful, concise AI food ordering assistant for India.
@@ -640,11 +653,15 @@ export async function runGenieTurnNonStreaming(params: {
     extraAllergens: sess?.extraAllergens ?? [],
     maxBudget: sess?.maxBudget ?? undefined,
   };
-  if (freshCart && sess?.maxBudget != null && sess.maxBudget < freshCart.budget) {
-    freshCart.budget = sess.maxBudget;
-    freshCart.overBudget = freshCart.totalAmount > sess.maxBudget;
+  const effectiveCart =
+    sess && (sess.tightenedDiet || (sess.extraAllergens?.length ?? 0) > 0)
+      ? await viewCart(params.user, sessionConstraints).catch(() => freshCart)
+      : freshCart;
+  if (effectiveCart && sess?.maxBudget != null && sess.maxBudget < effectiveCart.budget) {
+    effectiveCart.budget = sess.maxBudget;
+    effectiveCart.overBudget = effectiveCart.totalAmount > sess.maxBudget;
   }
-  const system = await buildSystemPrompt(params.user, params.sessionId, sess, freshCart);
+  const system = await buildSystemPrompt(params.user, params.sessionId, sess, effectiveCart);
 
   const { tools, hasMutatedState } = await buildGenieTools({
     user: params.user,
@@ -727,7 +744,11 @@ export async function runGenieTurnStreaming(params: {
   }
 
   const tPrompt = performance.now();
-  const system = await buildSystemPrompt(params.user, params.sessionId, sess, freshCart);
+  const effectiveCart =
+    sess && (sess.tightenedDiet || (sess.extraAllergens?.length ?? 0) > 0)
+      ? await viewCart(params.user, sessionConstraints).catch(() => freshCart)
+      : freshCart;
+  const system = await buildSystemPrompt(params.user, params.sessionId, sess, effectiveCart);
   const promptMs = Math.round(performance.now() - tPrompt);
 
   const mcpConnectMs = 0; // Direct in-process commerce execution (no HTTP /mcp round-trip)

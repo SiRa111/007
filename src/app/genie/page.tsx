@@ -6,7 +6,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, isToolUIPart } from "ai";
-import { Mic, MicOff, Send, Store, ChevronDown, ChevronUp, RotateCcw, Search, X } from "lucide-react";
+import { Mic, MicOff, Send, Store, ChevronDown, ChevronUp, RotateCcw, Search, X, SlidersHorizontal, ArrowUpDown } from "lucide-react";
 import { getDishImage, getRestaurantImage } from "@/lib/cuisine-images";
 
 interface CartState {
@@ -17,12 +17,20 @@ interface CartState {
     quantity: number;
     unitPrice: number;
     lineTotal: number;
+    unsafeReason?: string | null;
   }>;
   totalAmount: number;
   etaMinutes: number;
   budget: number;
   overBudget: boolean;
   requiresHighValueConfirmation: boolean;
+  hasUnsafeItems?: boolean;
+  unsafeItems?: Array<{
+    dishId: string;
+    name: string;
+    code: string;
+    reason: string;
+  }>;
 }
 
 interface RestaurantCard {
@@ -117,6 +125,7 @@ export default function GeniePage() {
   const [input, setInput] = useState("");
   const [cart, setCart] = useState<CartState | null>(null);
   const cartRef = useRef<CartState | null>(null);
+
   useEffect(() => {
     cartRef.current = cart;
   }, [cart]);
@@ -141,6 +150,65 @@ export default function GeniePage() {
   const [browseDishMatches, setBrowseDishMatches] = useState<
     Array<DishCard & { restaurantId: string; restaurantName: string; cuisine: string; isOpenNow?: boolean }>
   >([]);
+  const [showBrowseFilters, setShowBrowseFilters] = useState(false);
+  const [browseMaxPrice, setBrowseMaxPrice] = useState<number | null>(null);
+  const [browseMaxEta, setBrowseMaxEta] = useState<number | null>(null);
+  const [browseExcludedAllergens, setBrowseExcludedAllergens] = useState<string[]>([]);
+  const [browseSort, setBrowseSort] = useState<"default" | "eta" | "price_asc" | "price_desc">("default");
+
+  const activeFilterCount =
+    (browseMaxPrice != null ? 1 : 0) +
+    (browseMaxEta != null ? 1 : 0) +
+    browseExcludedAllergens.length;
+
+  function matchesDishFilters(d: { price: number; etaMinutes: number; allergens?: string[] }) {
+    if (browseMaxPrice != null && d.price > browseMaxPrice) return false;
+    if (browseMaxEta != null && d.etaMinutes > browseMaxEta) return false;
+    if (
+      browseExcludedAllergens.length > 0 &&
+      d.allergens?.some((a) => browseExcludedAllergens.includes(a.toLowerCase()))
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function sortItemsByBrowseSort<T extends { etaMinutes: number }>(
+    list: T[],
+    getPrice: (item: T) => number
+  ): T[] {
+    if (browseSort === "default") return list;
+    return [...list].sort((a, b) => {
+      if (browseSort === "eta") return a.etaMinutes - b.etaMinutes;
+      if (browseSort === "price_asc") return getPrice(a) - getPrice(b);
+      return getPrice(b) - getPrice(a);
+    });
+  }
+
+  const filteredRestaurants = useMemo(() => {
+    const filtered = restaurants.filter((r) => {
+      if (browseMaxPrice != null && r.minDishPrice > browseMaxPrice) return false;
+      if (browseMaxEta != null && r.etaMinutes > browseMaxEta) return false;
+      if (browseExcludedAllergens.length > 0 && r.topSafeDishes && r.topSafeDishes.length > 0) {
+        const hasSafeDish = r.topSafeDishes.some(
+          (d) => !d.allergens?.some((a) => browseExcludedAllergens.includes(a.toLowerCase()))
+        );
+        if (!hasSafeDish) return false;
+      }
+      return true;
+    });
+    return sortItemsByBrowseSort(filtered, (r) => r.minDishPrice);
+  }, [restaurants, browseMaxPrice, browseMaxEta, browseExcludedAllergens, browseSort]);
+
+  const filteredBrowseDishMatches = useMemo(() => {
+    const filtered = browseDishMatches.filter(matchesDishFilters);
+    return sortItemsByBrowseSort(filtered, (d) => d.price);
+  }, [browseDishMatches, browseMaxPrice, browseMaxEta, browseExcludedAllergens, browseSort]);
+
+  const filteredDishes = useMemo(() => {
+    const filtered = dishes.filter(matchesDishFilters);
+    return sortItemsByBrowseSort(filtered, (d) => d.price);
+  }, [dishes, browseMaxPrice, browseMaxEta, browseExcludedAllergens, browseSort]);
   const savedScrollYRef = useRef(0);
   const wasRestSelectedRef = useRef(false);
   const menuCacheRef = useRef<Record<string, DishCard[]>>({});
@@ -207,6 +275,16 @@ export default function GeniePage() {
       refreshCart();
       for (const part of message.parts) {
         if (isToolUIPart(part) && part.state === "output-available") {
+          if (part.type === "tool-add_to_cart" || part.type === "tool-clear_cart") {
+            setBudgetApprovedInSession(false);
+            if (userEmail && sessionId) {
+              try {
+                localStorage.removeItem(`twg_genie_budget_ok_${userEmail}_${sessionId}`);
+              } catch {
+                // Ignore storage errors
+              }
+            }
+          }
           const out = part.output as {
             ok?: boolean;
             code?: string;
@@ -853,7 +931,10 @@ export default function GeniePage() {
             </h2>
             <p className="mt-2 text-sm text-[#616161]">
               Your cart total (<strong>₹{cart.totalAmount}</strong>) exceeds your{" "}
-              <strong>₹{cart.budget}</strong> budget. Press OK to approve and place the order.
+              <strong>₹{cart.budget}</strong> budget.{" "}
+              {cart.requiresHighValueConfirmation
+                ? "Press OK to approve going over budget (orders above ₹2,000 also require a second confirmation)."
+                : "Press OK to approve and place the order."}
             </p>
             <div className="mt-6 flex items-center justify-between gap-3">
               <button
@@ -979,24 +1060,153 @@ export default function GeniePage() {
             <div className="browse-drawer-inner">
               <div className="max-h-[55vh] overflow-y-auto border-b border-[#e5e7eb] bg-[#eeece7]/50 p-4 sm:p-6 lg:max-h-[420px]">
               {!selectedRest && (
-                <div className="mb-4 flex items-center gap-2 rounded-full border border-[#d1d5db] bg-white px-3.5 py-2">
-                  <Search className="h-4 w-4 shrink-0 text-[#75758a]" />
-                  <input
-                    type="text"
-                    value={browseQuery}
-                    onChange={(e) => setBrowseQuery(e.target.value)}
-                    placeholder="Search dishes across restaurants (e.g. dosa, biryani, paneer)..."
-                    className="w-full bg-transparent text-xs text-[#17171c] outline-none placeholder:text-[#75758a]"
-                  />
-                  {browseQuery && (
+                <div className="mb-4 space-y-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex min-w-[200px] flex-1 items-center gap-2 rounded-full border border-[#d1d5db] bg-white px-3.5 py-2">
+                      <Search className="h-4 w-4 shrink-0 text-[#75758a]" />
+                      <input
+                        type="text"
+                        value={browseQuery}
+                        onChange={(e) => setBrowseQuery(e.target.value)}
+                        placeholder="Search dishes across restaurants (e.g. dosa, biryani, paneer)..."
+                        className="w-full bg-transparent text-xs text-[#17171c] outline-none placeholder:text-[#75758a]"
+                      />
+                      {browseQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setBrowseQuery("")}
+                          className="rounded-full p-0.5 text-[#75758a] hover:bg-[#eeece7] hover:text-[#17171c]"
+                          aria-label="Clear search"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+
                     <button
                       type="button"
-                      onClick={() => setBrowseQuery("")}
-                      className="rounded-full p-0.5 text-[#75758a] hover:bg-[#eeece7] hover:text-[#17171c]"
-                      aria-label="Clear search"
+                      onClick={() => setShowBrowseFilters((v) => !v)}
+                      aria-expanded={showBrowseFilters}
+                      className={`flex items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-medium transition-colors ${
+                        showBrowseFilters || activeFilterCount > 0
+                          ? "border-[#17171c] bg-[#17171c] text-white"
+                          : "border-[#d1d5db] bg-white text-[#17171c] hover:border-[#17171c]"
+                      }`}
                     >
-                      <X className="h-3.5 w-3.5" />
+                      <SlidersHorizontal className="h-3.5 w-3.5" />
+                      <span>Filter{activeFilterCount > 0 ? ` (${activeFilterCount})` : ""}</span>
                     </button>
+
+                    <div className="relative flex items-center rounded-full border border-[#d1d5db] bg-white px-3 py-1.5 text-xs text-[#17171c] hover:border-[#17171c]">
+                      <ArrowUpDown className="mr-1.5 h-3.5 w-3.5 shrink-0 text-[#75758a]" />
+                      <select
+                        aria-label="Sort browse menu"
+                        value={browseSort}
+                        onChange={(e) =>
+                          setBrowseSort(e.target.value as "default" | "eta" | "price_asc" | "price_desc")
+                        }
+                        className="cursor-pointer bg-transparent pr-1 text-xs font-medium text-[#17171c] outline-none"
+                      >
+                        <option value="default">Sort: Default</option>
+                        <option value="eta">Delivery time (fastest)</option>
+                        <option value="price_asc">Price: Low to High</option>
+                        <option value="price_desc">Price: High to Low</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {showBrowseFilters && (
+                    <div className="rounded-[14px] border border-[#e5e7eb] bg-white p-3.5 text-xs shadow-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
+                        <span className="font-mono-label text-[11px] uppercase text-[#75758a]">
+                          Filter Menu
+                        </span>
+                        {activeFilterCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBrowseMaxPrice(null);
+                              setBrowseMaxEta(null);
+                              setBrowseExcludedAllergens([]);
+                            }}
+                            className="text-[11px] font-medium text-[#1863dc] hover:underline"
+                          >
+                            Clear filters
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <div>
+                          <p className="mb-1.5 font-medium text-[#17171c]">Max Price</p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {[null, 150, 250, 350, 500].map((val) => (
+                              <button
+                                key={val ?? "any"}
+                                type="button"
+                                onClick={() => setBrowseMaxPrice(val)}
+                                className={`rounded-full border px-2.5 py-1 text-[11px] transition-colors ${
+                                  browseMaxPrice === val
+                                    ? "border-[#17171c] bg-[#17171c] text-white"
+                                    : "border-[#d1d5db] bg-white text-[#17171c] hover:border-[#17171c]"
+                                }`}
+                              >
+                                {val == null ? "Any" : `≤ ₹${val}`}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div>
+                          <p className="mb-1.5 font-medium text-[#17171c]">Max Delivery Time</p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {[null, 25, 35, 45].map((val) => (
+                              <button
+                                key={val ?? "any"}
+                                type="button"
+                                onClick={() => setBrowseMaxEta(val)}
+                                className={`rounded-full border px-2.5 py-1 text-[11px] transition-colors ${
+                                  browseMaxEta === val
+                                    ? "border-[#17171c] bg-[#17171c] text-white"
+                                    : "border-[#d1d5db] bg-white text-[#17171c] hover:border-[#17171c]"
+                                }`}
+                              >
+                                {val == null ? "Any" : `≤ ${val}m`}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="mt-3">
+                        <p className="mb-1.5 font-medium text-[#17171c]">Exclude Allergens</p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {["peanut", "dairy", "gluten", "egg", "soy", "tree_nut", "shellfish", "sesame"].map(
+                            (alg) => {
+                              const active = browseExcludedAllergens.includes(alg);
+                              return (
+                                <button
+                                  key={alg}
+                                  type="button"
+                                  onClick={() =>
+                                    setBrowseExcludedAllergens((prev) =>
+                                      active ? prev.filter((x) => x !== alg) : [...prev, alg]
+                                    )
+                                  }
+                                  className={`rounded-full border px-2.5 py-1 text-[11px] capitalize transition-colors ${
+                                    active
+                                      ? "border-[#b30000] bg-[#b30000] text-white"
+                                      : "border-[#d1d5db] bg-white text-[#17171c] hover:border-[#17171c]"
+                                  }`}
+                                >
+                                  {alg.replace("_", " ")}
+                                </button>
+                              );
+                            }
+                          )}
+                        </div>
+                      </div>
+                    </div>
                   )}
                 </div>
               )}
@@ -1039,7 +1249,7 @@ export default function GeniePage() {
                     </button>
                   </div>
                   <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
-                    {dishes.map((d, idx) => {
+                    {filteredDishes.map((d, idx) => {
                       const img = getDishImage(d.name, selectedRest.cuisine);
                       const isUnavailable = selectedRest.isOpenNow === false;
                       const allergens = d.allergens ?? [];
@@ -1093,6 +1303,12 @@ export default function GeniePage() {
                               unoptimized
                               loading="lazy"
                               sizes="(max-width: 640px) 90vw, 320px"
+                              onError={(e) => {
+                                const el = e.currentTarget;
+                                if (el.dataset.fbApplied) return;
+                                el.dataset.fbApplied = "1";
+                                el.src = img.fallbackSrc;
+                              }}
                               className={`card-img-zoom object-cover ${
                                 isUnavailable ? "grayscale" : ""
                               }`}
@@ -1195,15 +1411,15 @@ export default function GeniePage() {
                   <p className="mb-3 text-xs font-medium text-[#75758a]">
                     {browseSearching
                       ? `Searching dishes for "${browseQuery.trim()}"...`
-                      : `${browseDishMatches.length} safe dish${browseDishMatches.length === 1 ? "" : "es"} matching "${browseQuery.trim()}"`}
+                      : `${filteredBrowseDishMatches.length} safe dish${filteredBrowseDishMatches.length === 1 ? "" : "es"} matching "${browseQuery.trim()}"`}
                   </p>
-                  {!browseSearching && browseDishMatches.length === 0 ? (
+                  {!browseSearching && filteredBrowseDishMatches.length === 0 ? (
                     <p className="rounded-[12px] border border-[#e5e7eb] bg-white p-4 text-center text-xs text-[#616161]">
-                      No safe dishes found for &ldquo;{browseQuery.trim()}&rdquo;.
+                      No safe dishes found for &ldquo;{browseQuery.trim()}&rdquo; with the selected filters.
                     </p>
                   ) : (
                     <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
-                      {browseDishMatches.map((d) => {
+                      {filteredBrowseDishMatches.map((d) => {
                         const img = getDishImage(d.name, d.cuisine);
                         const isUnavailable = d.isOpenNow === false;
                         const allergens = d.allergens ?? [];
@@ -1247,6 +1463,12 @@ export default function GeniePage() {
                               unoptimized
                               loading="lazy"
                               sizes="(max-width: 640px) 90vw, 320px"
+                              onError={(e) => {
+                                const el = e.currentTarget;
+                                if (el.dataset.fbApplied) return;
+                                el.dataset.fbApplied = "1";
+                                el.src = img.fallbackSrc;
+                              }}
                               className={`card-img-zoom object-cover ${
                                 isUnavailable ? "grayscale" : ""
                               }`}
@@ -1347,8 +1569,24 @@ export default function GeniePage() {
                   )}
                 </div>
               ) : (
+                filteredRestaurants.length === 0 ? (
+                  <div className="rounded-[14px] border border-[#e5e7eb] bg-white p-6 text-center text-xs text-[#616161]">
+                    No restaurants match your current filters.{" "}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBrowseMaxPrice(null);
+                        setBrowseMaxEta(null);
+                        setBrowseExcludedAllergens([]);
+                      }}
+                      className="font-medium text-[#1863dc] underline"
+                    >
+                      Clear filters
+                    </button>
+                  </div>
+                ) : (
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                  {restaurants.map((r, idx) => {
+                  {filteredRestaurants.map((r, idx) => {
                     const img = getRestaurantImage(r.id, r.name, r.cuisine);
                     const isClosed = r.isOpenNow === false;
                     return (
@@ -1369,6 +1607,12 @@ export default function GeniePage() {
                             unoptimized
                             loading="lazy"
                             sizes="(max-width: 640px) 90vw, 260px"
+                            onError={(e) => {
+                              const el = e.currentTarget;
+                              if (el.dataset.fbApplied) return;
+                              el.dataset.fbApplied = "1";
+                              el.src = img.fallbackSrc;
+                            }}
                             className={`card-img-zoom object-cover ${
                               isClosed ? "grayscale opacity-75" : ""
                             }`}
@@ -1398,6 +1642,7 @@ export default function GeniePage() {
                     );
                   })}
                 </div>
+                )
               )}
               </div>
             </div>
@@ -1787,6 +2032,12 @@ export default function GeniePage() {
                           unoptimized
                           loading="eager"
                           sizes="320px"
+                          onError={(e) => {
+                            const el = e.currentTarget;
+                            if (el.dataset.fbApplied) return;
+                            el.dataset.fbApplied = "1";
+                            el.src = dishImg.fallbackSrc;
+                          }}
                           className="object-cover"
                         />
 
@@ -1827,6 +2078,24 @@ export default function GeniePage() {
               <p className="text-xs text-[#616161]">
                 Estimated delivery: <strong>{cart.etaMinutes} min</strong> · Budget: ₹{cart.budget}
               </p>
+              {cart.unsafeItems && cart.unsafeItems.length > 0 && (
+                <div
+                  role="alert"
+                  className="rounded-[8px] border border-[#b30000]/30 bg-[#ff7759]/20 p-3 text-xs text-[#b30000]"
+                >
+                  <p className="font-semibold">
+                    Unsafe item{cart.unsafeItems.length > 1 ? "s" : ""} in cart for your current
+                    profile (ordering blocked):
+                  </p>
+                  <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                    {cart.unsafeItems.map((u) => (
+                      <li key={u.dishId}>
+                        <strong>{u.name}</strong>: {u.reason}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               {cart.overBudget && (
                 <div className="rounded-[8px] bg-[#ff7759]/20 p-3 text-xs text-[#b30000]">
                   Over your ₹{cart.budget} budget. Explicit approval required.
