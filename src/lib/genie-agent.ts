@@ -4,7 +4,7 @@ import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { tool, stepCountIs, streamText, generateText, type ModelMessage } from "ai";
 import { z } from "zod";
 import { db } from "@/db";
-import { chatSessions, orders, type DietType } from "@/db/schema";
+import { carts, chatSessions, orders, type DietType } from "@/db/schema";
 import { and, desc, eq } from "drizzle-orm";
 import { appendAgentTurnLog, type AgentStepLog, type ToolCallLog } from "@/lib/agent-logger";
 import type { AuthUser } from "@/lib/auth";
@@ -157,6 +157,13 @@ export async function getOrUpdateChatSession(
     .where(eq(chatSessions.id, sessionId))
     .returning();
 
+  if (nextBudget !== existing.maxBudget) {
+    await db
+      .update(carts)
+      .set({ overBudgetApproved: false, updatedAt: new Date() })
+      .where(eq(carts.userId, userId));
+  }
+
   return updated;
 }
 
@@ -255,7 +262,12 @@ export async function buildGenieTools(params: {
         parsed = { ok: true, data };
       } catch (err) {
         if (err instanceof DomainError) {
-          parsed = { ok: false, code: err.code, error: err.message };
+          parsed = {
+            ok: false,
+            code: err.code,
+            error: err.message,
+            ...(err.details ? { data: err.details } : {}),
+          };
         } else {
           parsed = {
             ok: false,
@@ -348,14 +360,25 @@ export async function buildGenieTools(params: {
         replaceCart: z.boolean().optional(),
       }),
       execute: async (args) => {
-        const result = await callTool("add_to_cart", args);
+        // Typed chat messages must never count as over-budget approval
+        const result = await callTool("add_to_cart", {
+          ...args,
+          approveOverBudget: Boolean(budgetApprovedByButton),
+        });
+        if (!result.ok && result.code === "OVER_BUDGET_APPROVAL_REQUIRED") {
+          blockedBudgetThisTurn = true;
+          return {
+            ...result,
+            error:
+              "Over budget! This item was NOT added. Ask the user to press Yes in the Over-Budget popup on screen to approve and add it.",
+          };
+        }
         if (result.ok) {
           await db
             .update(chatSessions)
             .set({
               lastPreviewId: null,
               lastPreviewAt: null,
-              budgetAcked: false,
               highValueAcked: false,
             })
             .where(and(eq(chatSessions.id, sessionId), eq(chatSessions.userId, userId)));

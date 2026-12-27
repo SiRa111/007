@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
-import { chatSessions } from "@/db/schema";
+import { carts, chatSessions } from "@/db/schema";
 import { getAuthContext } from "@/lib/auth";
 import { addToCart, DomainError, viewCart, type SessionConstraints } from "@/services/commerce";
 
@@ -12,6 +12,7 @@ const cartSchema = z.object({
   action: z.enum(["add", "set_quantity", "remove", "swap"]).optional(),
   swapFromDishId: z.string().optional(),
   replaceCart: z.boolean().optional(),
+  approveOverBudget: z.boolean().optional(),
   sessionId: z.string().optional(),
 });
 
@@ -26,10 +27,16 @@ export async function GET(req: Request) {
   let sessionConstraints: SessionConstraints | undefined;
   if (sessionId) {
     if (resetBudget) {
-      await db
-        .update(chatSessions)
-        .set({ maxBudget: null })
-        .where(and(eq(chatSessions.id, sessionId), eq(chatSessions.userId, auth.user.id)));
+      await Promise.all([
+        db
+          .update(chatSessions)
+          .set({ maxBudget: null })
+          .where(and(eq(chatSessions.id, sessionId), eq(chatSessions.userId, auth.user.id))),
+        db
+          .update(carts)
+          .set({ overBudgetApproved: false, updatedAt: new Date() })
+          .where(eq(carts.userId, auth.user.id)),
+      ]);
     }
     const [sess] = await db
       .select()
@@ -63,18 +70,7 @@ export async function POST(req: Request) {
         { status: 400 }
       );
     }
-    const cart = await addToCart(auth.user, parsed.data);
-    // Any cart change invalidates old order previews and resets budget approval.
-    await db
-      .update(chatSessions)
-      .set({
-        lastPreviewId: null,
-        lastPreviewAt: null,
-        budgetAcked: false,
-        highValueAcked: false,
-      })
-      .where(eq(chatSessions.userId, auth.user.id));
-
+    let sessionConstraints: SessionConstraints | undefined;
     if (parsed.data.sessionId) {
       const [sess] = await db
         .select()
@@ -87,18 +83,32 @@ export async function POST(req: Request) {
         )
         .limit(1);
       if (sess) {
-        const effectiveCart = await viewCart(auth.user, {
+        sessionConstraints = {
           tightenedDiet: sess.tightenedDiet ?? undefined,
           extraAllergens: sess.extraAllergens ?? [],
           maxBudget: sess.maxBudget ?? undefined,
-        });
-        return NextResponse.json(effectiveCart);
+        };
       }
     }
+
+    const cart = await addToCart(auth.user, parsed.data, sessionConstraints);
+    // Any cart change invalidates old order previews (while keeping cart-level over-budget approval).
+    await db
+      .update(chatSessions)
+      .set({
+        lastPreviewId: null,
+        lastPreviewAt: null,
+        highValueAcked: false,
+      })
+      .where(eq(chatSessions.userId, auth.user.id));
+
     return NextResponse.json(cart);
   } catch (err) {
     if (err instanceof DomainError) {
-      return NextResponse.json({ error: err.message, code: err.code }, { status: err.status });
+      return NextResponse.json(
+        { error: err.message, code: err.code, ...(err.details ?? {}) },
+        { status: err.status }
+      );
     }
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Failed to update cart" },

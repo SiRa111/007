@@ -23,6 +23,7 @@ interface CartState {
   etaMinutes: number;
   budget: number;
   overBudget: boolean;
+  overBudgetApproved?: boolean;
   requiresHighValueConfirmation: boolean;
   hasUnsafeItems?: boolean;
   unsafeItems?: Array<{
@@ -214,6 +215,14 @@ export default function GeniePage() {
   const menuCacheRef = useRef<Record<string, DishCard[]>>({});
   const [budgetApprovedInSession, setBudgetApprovedInSession] = useState(false);
   const [overBudgetPopupOpen, setOverBudgetPopupOpen] = useState(false);
+  const [pendingOverBudgetAction, setPendingOverBudgetAction] = useState<{
+    dishId: string;
+    dishName?: string;
+    action: "add" | "set_quantity" | "swap";
+    quantity: number;
+    projectedTotal?: number;
+    budget?: number;
+  } | null>(null);
   const [cartBusyDishId, setCartBusyDishId] = useState<string | null>(null);
   const [cartActionError, setCartActionError] = useState<string | null>(null);
   const [cartToast, setCartToast] = useState<string | null>(null);
@@ -275,21 +284,20 @@ export default function GeniePage() {
       refreshCart();
       for (const part of message.parts) {
         if (isToolUIPart(part) && part.state === "output-available") {
-          if (part.type === "tool-add_to_cart" || part.type === "tool-clear_cart") {
+          if (part.type === "tool-clear_cart") {
             setBudgetApprovedInSession(false);
-            if (userEmail && sessionId) {
-              try {
-                localStorage.removeItem(`twg_genie_budget_ok_${userEmail}_${sessionId}`);
-              } catch {
-                // Ignore storage errors
-              }
-            }
           }
           const out = part.output as {
             ok?: boolean;
             code?: string;
             data?: {
               overBudget?: boolean;
+              dishId?: string;
+              dishName?: string;
+              action?: "add" | "set_quantity" | "swap";
+              quantity?: number;
+              projectedTotal?: number;
+              budget?: number;
               order?: {
                 id?: string;
                 status?: string;
@@ -300,12 +308,15 @@ export default function GeniePage() {
           };
           if (out?.code === "OVER_BUDGET_APPROVAL_REQUIRED") {
             setBudgetApprovedInSession(false);
-            if (userEmail && sessionId) {
-              try {
-                localStorage.removeItem(`twg_genie_budget_ok_${userEmail}_${sessionId}`);
-              } catch {
-                // Ignore storage errors
-              }
+            if (out.data?.dishId) {
+              setPendingOverBudgetAction({
+                dishId: out.data.dishId,
+                dishName: out.data.dishName,
+                action: out.data.action ?? "add",
+                quantity: out.data.quantity ?? 1,
+                projectedTotal: out.data.projectedTotal,
+                budget: out.data.budget,
+              });
             }
             setOverBudgetPopupOpen(true);
           } else if (out?.data?.overBudget && !budgetApprovedInSession) {
@@ -346,6 +357,7 @@ export default function GeniePage() {
     if (res.ok) {
       const nextCart: CartState = await res.json();
       setCart(nextCart);
+      setBudgetApprovedInSession(Boolean(nextCart?.overBudgetApproved));
       return nextCart;
     }
     return null;
@@ -364,23 +376,14 @@ export default function GeniePage() {
   async function handleQuickCart(
     dishId: string,
     nextAction: "add" | "set_quantity" | "remove",
-    nextQty: number
+    nextQty: number,
+    approveOverBudget = false
   ) {
     if (cartBusyDishId) return;
     const prevCart = cart;
     const prevQty = prevCart?.items.find((i) => i.dishId === dishId)?.quantity ?? 0;
     setCartBusyDishId(dishId);
     setCartActionError(null);
-    // Any cart change invalidates prior budget approval and stale previews.
-    setBudgetApprovedInSession(false);
-    setOverBudgetPopupOpen(false);
-    if (userEmail && sessionId) {
-      try {
-        localStorage.removeItem(`twg_genie_budget_ok_${userEmail}_${sessionId}`);
-      } catch {
-        // Ignore storage errors
-      }
-    }
     try {
       const res = await fetch("/api/cart", {
         method: "POST",
@@ -390,24 +393,35 @@ export default function GeniePage() {
           action: nextAction,
           quantity: nextQty,
           sessionId,
+          approveOverBudget,
         }),
       });
       const data = await res.json();
       if (!res.ok) {
         setCart(prevCart);
+        if (data.code === "OVER_BUDGET_APPROVAL_REQUIRED" && nextAction !== "remove") {
+          setPendingOverBudgetAction({
+            dishId,
+            dishName: data.dishName,
+            action: nextAction,
+            quantity: nextQty,
+            projectedTotal: data.projectedTotal,
+            budget: data.budget,
+          });
+          setOverBudgetPopupOpen(true);
+          return;
+        }
         setCartActionError(data.error || "Could not update cart.");
         return;
       }
       setCart(data);
+      setBudgetApprovedInSession(Boolean(data?.overBudgetApproved));
       if (nextAction === "add" || (nextAction === "set_quantity" && nextQty > prevQty)) {
         showCartToast("Added to cart");
       } else if (nextAction === "remove" || nextQty <= 0) {
         showCartToast("Removed from cart");
       } else {
         showCartToast("Updated cart");
-      }
-      if (data?.overBudget && data.totalAmount > data.budget) {
-        setOverBudgetPopupOpen(true);
       }
     } catch {
       setCart(prevCart);
@@ -914,36 +928,50 @@ export default function GeniePage() {
   return (
     <div className="flex min-h-screen flex-col bg-white lg:h-[calc(100dvh-73px)] lg:min-h-0 lg:overflow-hidden">
 
-      {overBudgetPopupOpen &&
-        cart &&
-        cart.totalAmount > cart.budget &&
-        !budgetApprovedInSession && (
+      {overBudgetPopupOpen && (pendingOverBudgetAction || (cart && cart.totalAmount > cart.budget && !budgetApprovedInSession)) && (
         <div
           role="dialog"
           aria-modal="true"
           aria-label="Over budget confirmation"
+          onClick={() => {
+            setOverBudgetPopupOpen(false);
+            setPendingOverBudgetAction(null);
+          }}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4"
         >
-          <div className="w-full max-w-sm rounded-[22px] border border-[#e5e7eb] bg-white p-6 shadow-xl">
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-[22px] border border-[#e5e7eb] bg-white p-6 shadow-xl"
+          >
             <p className="font-mono-label text-xs uppercase text-[#b30000]">GOING OVER BUDGET</p>
             <h2 className="mt-2 font-display text-2xl text-[#17171c]">
               You want to go over budget?
             </h2>
             <p className="mt-2 text-sm text-[#616161]">
-              Your cart total (<strong>₹{cart.totalAmount}</strong>) exceeds your{" "}
-              <strong>₹{cart.budget}</strong> budget.{" "}
-              {cart.requiresHighValueConfirmation
-                ? "Press OK to approve going over budget (orders above ₹2,000 also require a second confirmation)."
-                : "Press OK to approve and place the order."}
+              {pendingOverBudgetAction ? (
+                <>
+                  Adding{" "}
+                  <strong>{pendingOverBudgetAction.dishName || "this item"}</strong> brings your
+                  cart total to{" "}
+                  <strong>₹{pendingOverBudgetAction.projectedTotal ?? cart?.totalAmount ?? 0}</strong>
+                  , exceeding your{" "}
+                  <strong>₹{pendingOverBudgetAction.budget ?? cart?.budget ?? 0}</strong> budget.
+                  Press Yes to add it and approve over-budget items for this cart.
+                </>
+              ) : (
+                <>
+                  Your cart total (<strong>₹{cart?.totalAmount ?? 0}</strong>) exceeds your{" "}
+                  <strong>₹{cart?.budget ?? 0}</strong> budget. Press Yes to approve going over
+                  budget for this cart.
+                </>
+              )}
             </p>
             <div className="mt-6 flex items-center justify-between gap-3">
               <button
                 type="button"
-                onClick={async () => {
+                onClick={() => {
                   setOverBudgetPopupOpen(false);
-                  setBudgetApprovedInSession(false);
-                  await fetch("/api/cart/clear", { method: "POST" });
-                  await refreshCart();
+                  setPendingOverBudgetAction(null);
                 }}
                 className="btn-pill-outline flex-1"
               >
@@ -951,24 +979,25 @@ export default function GeniePage() {
               </button>
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
+                  const pending = pendingOverBudgetAction;
                   setOverBudgetPopupOpen(false);
+                  setPendingOverBudgetAction(null);
                   setBudgetApprovedInSession(true);
-                  if (userEmail) {
-                    try {
-                      localStorage.setItem(`twg_genie_budget_ok_${userEmail}_${sessionId}`, "1");
-                    } catch {
-                      // ignore
-                    }
+                  if (pending) {
+                    const actionForQuick =
+                      pending.action === "swap" ? "add" : pending.action;
+                    await handleQuickCart(pending.dishId, actionForQuick, pending.quantity, true);
+                  } else {
+                    sendMessage(
+                      { text: "Yes, I approve going over budget." },
+                      { body: { sessionId, budgetApprovedByButton: true } }
+                    );
                   }
-                  sendMessage(
-                    { text: "Yes, I approve going over budget." },
-                    { body: { sessionId, budgetApprovedByButton: true } }
-                  );
                 }}
                 className="btn-primary flex-1"
               >
-                OK
+                Yes
               </button>
             </div>
           </div>

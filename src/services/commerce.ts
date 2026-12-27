@@ -343,7 +343,7 @@ export async function clearCart(user: AuthUser) {
     await db.delete(cartItems).where(eq(cartItems.cartId, cart.id));
     await db
       .update(carts)
-      .set({ restaurantId: null, updatedAt: new Date() })
+      .set({ restaurantId: null, overBudgetApproved: false, updatedAt: new Date() })
       .where(eq(carts.id, cart.id));
   }
   await invalidateUserConfirmations(user.id);
@@ -362,6 +362,7 @@ export interface AddToCartInput {
   action?: "add" | "set_quantity" | "remove" | "swap";
   swapFromDishId?: string;
   replaceCart?: boolean;
+  approveOverBudget?: boolean;
 }
 
 export async function addToCart(
@@ -380,7 +381,7 @@ export async function addToCart(
     if (remaining.length === 0) {
       await db
         .update(carts)
-        .set({ restaurantId: null, updatedAt: new Date() })
+        .set({ restaurantId: null, overBudgetApproved: false, updatedAt: new Date() })
         .where(eq(carts.id, cart.id));
     }
     await invalidateUserConfirmations(user.id);
@@ -423,36 +424,71 @@ export async function addToCart(
     throw new DomainError(allergenCheck.code!, allergenCheck.reason!, 400);
   }
 
-  // Handle swap: remove old dish first
-  if (action === "swap" && input.swapFromDishId) {
+  // Check single-restaurant cart constraint BEFORE mutating anything
+  const existingItems = await db.select().from(cartItems).where(eq(cartItems.cartId, cart.id));
+  const switchingRestaurant =
+    existingItems.length > 0 && Boolean(cart.restaurantId) && cart.restaurantId !== dish.restaurantId;
+  if (switchingRestaurant && !input.replaceCart) {
+    throw new DomainError(
+      "DIFFERENT_RESTAURANT",
+      `Your cart currently has items from another restaurant (${cart.restaurantId}). Pass replaceCart: true to clear it and switch to ${rest.name}.`,
+      409
+    );
+  }
+
+  const qty = Math.max(1, Math.floor(input.quantity ?? 1));
+  const itemsForProjection = switchingRestaurant
+    ? []
+    : existingItems.filter(
+        (i) => !(action === "swap" && input.swapFromDishId && i.dishId === input.swapFromDishId)
+      );
+  const currentTotal = existingItems.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0);
+  const existingTarget = itemsForProjection.find((i) => i.dishId === dish.id);
+  const otherTotal = itemsForProjection
+    .filter((i) => i.dishId !== dish.id)
+    .reduce((sum, i) => sum + i.unitPrice * i.quantity, 0);
+  const projectedTargetQty = existingTarget
+    ? action === "set_quantity"
+      ? qty
+      : existingTarget.quantity + qty
+    : qty;
+  const projectedTotal = otherTotal + projectedTargetQty * dish.price;
+
+  // Check over-budget BEFORE adding/mutating cartItems
+  const needsOverBudgetApproval =
+    projectedTotal > effective.budget &&
+    (projectedTotal > currentTotal || switchingRestaurant) &&
+    !(cart.overBudgetApproved && !switchingRestaurant) &&
+    !input.approveOverBudget;
+
+  if (needsOverBudgetApproval) {
+    throw new DomainError(
+      "OVER_BUDGET_APPROVAL_REQUIRED",
+      `Adding ${sanitizeUntrustedText(dish.name)} brings your cart total to ₹${projectedTotal}, exceeding your ₹${effective.budget} budget. Explicit approval is required before adding.`,
+      400,
+      {
+        dishId: dish.id,
+        dishName: sanitizeUntrustedText(dish.name),
+        action,
+        quantity: qty,
+        projectedTotal,
+        budget: effective.budget,
+      }
+    );
+  }
+
+  // Handle swap or restaurant switch only after all checks pass
+  if (switchingRestaurant) {
+    await db.delete(cartItems).where(eq(cartItems.cartId, cart.id));
+  } else if (action === "swap" && input.swapFromDishId) {
     await db
       .delete(cartItems)
       .where(and(eq(cartItems.cartId, cart.id), eq(cartItems.dishId, input.swapFromDishId)));
   }
 
-  // Check single-restaurant cart constraint
-  const existingItems = await db.select().from(cartItems).where(eq(cartItems.cartId, cart.id));
-  if (
-    existingItems.length > 0 &&
-    cart.restaurantId &&
-    cart.restaurantId !== dish.restaurantId
-  ) {
-    if (!input.replaceCart) {
-      throw new DomainError(
-        "DIFFERENT_RESTAURANT",
-        `Your cart currently has items from another restaurant (${cart.restaurantId}). Pass replaceCart: true to clear it and switch to ${rest.name}.`,
-        409
-      );
-    }
-    await db.delete(cartItems).where(eq(cartItems.cartId, cart.id));
-  }
-
-  const qty = Math.max(1, Math.floor(input.quantity ?? 1));
-  const [existingItem] = await db
-    .select()
-    .from(cartItems)
-    .where(and(eq(cartItems.cartId, cart.id), eq(cartItems.dishId, dish.id)))
-    .limit(1);
+  const existingItem = switchingRestaurant
+    ? undefined
+    : existingItems.find((i) => i.dishId === dish.id);
 
   if (existingItem) {
     const newQty = action === "set_quantity" ? qty : existingItem.quantity + qty;
@@ -469,9 +505,19 @@ export async function addToCart(
     });
   }
 
+  const nextOverBudgetApproved = input.approveOverBudget
+    ? true
+    : switchingRestaurant
+    ? false
+    : cart.overBudgetApproved;
+
   await db
     .update(carts)
-    .set({ restaurantId: dish.restaurantId, updatedAt: new Date() })
+    .set({
+      restaurantId: dish.restaurantId,
+      overBudgetApproved: nextOverBudgetApproved,
+      updatedAt: new Date(),
+    })
     .where(eq(carts.id, cart.id));
 
   await invalidateUserConfirmations(user.id);
@@ -488,6 +534,7 @@ export async function viewCart(user: AuthUser, session?: SessionConstraints) {
       etaMinutes: 0,
       budget: getEffectiveConstraints(user, session).budget,
       overBudget: false,
+      overBudgetApproved: false,
       requiresHighValueConfirmation: false,
       hasUnsafeItems: false,
       unsafeItems: [],
@@ -517,6 +564,7 @@ export async function viewCart(user: AuthUser, session?: SessionConstraints) {
       etaMinutes: 0,
       budget: getEffectiveConstraints(user, session).budget,
       overBudget: false,
+      overBudgetApproved: false,
       requiresHighValueConfirmation: false,
       hasUnsafeItems: false,
       unsafeItems: [],
@@ -571,6 +619,7 @@ export async function viewCart(user: AuthUser, session?: SessionConstraints) {
     etaMinutes,
     budget: effective.budget,
     overBudget: totalAmount > effective.budget,
+    overBudgetApproved: cart.overBudgetApproved,
     requiresHighValueConfirmation: totalAmount > 2000,
     hasUnsafeItems: unsafeItems.length > 0,
     unsafeItems,
@@ -775,7 +824,8 @@ export async function placeOrder(
 
   const isOverBudget = liveTotal > effective.budget;
   const isHighValue = liveTotal > 2000;
-  const alreadyApprovedOverBudget = tokenRow.overBudgetApprovedAt !== null;
+  const alreadyApprovedOverBudget =
+    tokenRow.overBudgetApprovedAt !== null || cart.overBudgetApproved;
 
   if (isOverBudget && !alreadyApprovedOverBudget && !input.approveOverBudget) {
     throw new DomainError(
@@ -856,7 +906,7 @@ export async function placeOrder(
   await db.delete(cartItems).where(eq(cartItems.cartId, cart.id));
   await db
     .update(carts)
-    .set({ restaurantId: null, updatedAt: new Date() })
+    .set({ restaurantId: null, overBudgetApproved: false, updatedAt: new Date() })
     .where(eq(carts.id, cart.id));
 
   return createdOrder;

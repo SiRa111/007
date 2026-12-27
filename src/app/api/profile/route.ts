@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/db";
-import { chatSessions, users } from "@/db/schema";
+import { carts, chatSessions, users } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { createBearerTokenForUser, getAuthContext, invalidateUserTokenCache } from "@/lib/auth";
 import { CITY_CENTERS } from "@/lib/geo";
@@ -104,7 +104,13 @@ export async function PATCH(req: Request) {
       };
       if (parsed.data.diet !== undefined) sessionReset.tightenedDiet = null;
       if (parsed.data.allergens !== undefined) sessionReset.extraAllergens = [];
-      if (parsed.data.defaultBudget !== undefined) sessionReset.maxBudget = null;
+      if (parsed.data.defaultBudget !== undefined) {
+        sessionReset.maxBudget = null;
+        await db
+          .update(carts)
+          .set({ overBudgetApproved: false, updatedAt: new Date() })
+          .where(eq(carts.userId, auth.user.id));
+      }
 
       await db
         .update(chatSessions)

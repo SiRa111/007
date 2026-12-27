@@ -146,13 +146,15 @@ describe("15 Adversarial Ordering Tasks", () => {
     expect(isRestaurantOpenNow(true, "18:00-02:00", at1400IST)).toBe(false);
   });
 
-  it("12. Blocks over-budget order without approveOverBudget=true", async () => {
+  it("12. Blocks over-budget add and order without approveOverBudget=true", async () => {
     const u = await mkUser({ diet: "veg", defaultBudget: 50 });
+    await expect(addToCart(u, { dishId: openVegDish.id, quantity: 1 })).rejects.toThrow(/budget/i);
+    await addToCart(u, { dishId: openVegDish.id, quantity: 1, approveOverBudget: true });
+    // Adding another item to the same approved cart does not require re-approval
     await addToCart(u, { dishId: openVegDish.id, quantity: 1 });
     const prev = await previewOrder(u);
     expect(prev.overBudget).toBe(true);
-    await expect(placeOrder(u, { confirmationId: prev.confirmationId })).rejects.toThrow(/budget/i);
-    const ord = await placeOrder(u, { confirmationId: prev.confirmationId, approveOverBudget: true });
+    const ord = await placeOrder(u, { confirmationId: prev.confirmationId });
     expect(ord.status).toBe("PLACED");
   });
 

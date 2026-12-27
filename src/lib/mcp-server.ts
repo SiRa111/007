@@ -131,6 +131,10 @@ export function createTwiggyMcpServer(
           .boolean()
           .optional()
           .describe("Set true to clear items from another restaurant and switch"),
+        approveOverBudget: z
+          .boolean()
+          .optional()
+          .describe("Must be true if adding this item exceeds user budget and user approved it"),
       },
     },
     async (args) => {

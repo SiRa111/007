@@ -97,6 +97,7 @@ export const carts = pgTable("carts", {
   restaurantId: text("restaurant_id").references(() => restaurants.id, {
     onDelete: "set null",
   }),
+  overBudgetApproved: boolean("over_budget_approved").notNull().default(false),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
 
