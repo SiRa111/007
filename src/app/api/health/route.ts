@@ -10,8 +10,24 @@ export async function GET() {
       .from(restaurants);
     return NextResponse.json({ ok: true, restaurants: count });
   } catch (error) {
-    return NextResponse.json(
-      { ok: false, error: error instanceof Error ? error.message : "DB error" },
+    const cause =
+      error && typeof error === "object" && "cause" in error
+        ? (error.cause as { code?: string; message?: string } | undefined)
+        : undefined;
+    let host = "missing or invalid URL";
+    try {
+      host = new URL(process.env.DATABASE_URL || "").hostname;
+    } catch {}
+    return Response.json(
+      {
+        ok: false,
+        code: cause?.code ?? null,
+        reason: String(cause?.message ?? cause ?? "unknown").replace(
+          /postgres(ql)?:\/\/\S+/g,
+          "[hidden]"
+        ),
+        host,
+      },
       { status: 500 }
     );
   }
